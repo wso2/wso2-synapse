@@ -100,6 +100,7 @@ import static org.apache.synapse.unittest.Constants.TEST_CASES;
 import static org.apache.synapse.unittest.Constants.TEST_CASE_INPUT_PROPERTIES;
 import static org.apache.synapse.unittest.Constants.TEST_CASE_INPUT_PROPERTY_NAME;
 import static org.apache.synapse.unittest.Constants.TEST_CASE_INPUT_PROPERTY_SCOPE;
+import static org.apache.synapse.unittest.Constants.TEST_CASE_INPUT_PROPERTY_TYPE;
 import static org.apache.synapse.unittest.Constants.TEST_CASE_INPUT_PROPERTY_VALUE;
 import static org.apache.synapse.unittest.Constants.TEST_CASE_INPUT_VARIABLES;
 import static org.apache.synapse.unittest.Constants.TEST_CASE_INPUT_VARIABLE_NAME;
@@ -414,6 +415,8 @@ class SynapseTestcaseDataReader {
 
                 String propName = propertyNode.getAttributeValue(new QName(TEST_CASE_INPUT_PROPERTY_NAME));
                 String propValue = propertyNode.getAttributeValue(new QName(TEST_CASE_INPUT_PROPERTY_VALUE));
+                //Optional data type of the property, same as the Property mediator. Null if not given.
+                String propType = propertyNode.getAttributeValue(new QName(TEST_CASE_INPUT_PROPERTY_TYPE));
                 String propScope = "default";
 
                 if (propertyNode.getAttributeValue(new QName(TEST_CASE_INPUT_PROPERTY_SCOPE)) != null) {
@@ -424,6 +427,7 @@ class SynapseTestcaseDataReader {
                 propertyMap.put(TEST_CASE_INPUT_PROPERTY_NAME, propName);
                 propertyMap.put(TEST_CASE_INPUT_PROPERTY_VALUE, propValue);
                 propertyMap.put(TEST_CASE_INPUT_PROPERTY_SCOPE, propScope);
+                propertyMap.put(TEST_CASE_INPUT_PROPERTY_TYPE, propType);
                 properties.add(propertyMap);
             }
 

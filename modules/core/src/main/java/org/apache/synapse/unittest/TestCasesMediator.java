@@ -55,6 +55,7 @@ import org.apache.synapse.config.SynapseConfiguration;
 import org.apache.synapse.core.SynapseEnvironment;
 import org.apache.synapse.core.axis2.Axis2MessageContext;
 import org.apache.synapse.core.axis2.Axis2SynapseEnvironment;
+import org.apache.synapse.mediators.builtin.PropertyMediator;
 import org.apache.synapse.mediators.v2.Utils;
 import org.apache.synapse.unittest.testcase.data.classes.TestCase;
 import org.apache.synapse.util.xpath.ext.XpathExtensionUtil;
@@ -90,6 +91,7 @@ import static org.apache.synapse.unittest.Constants.PUT_METHOD;
 import static org.apache.synapse.unittest.Constants.STRING_UTF8;
 import static org.apache.synapse.unittest.Constants.TEST_CASE_INPUT_PROPERTY_NAME;
 import static org.apache.synapse.unittest.Constants.TEST_CASE_INPUT_PROPERTY_SCOPE;
+import static org.apache.synapse.unittest.Constants.TEST_CASE_INPUT_PROPERTY_TYPE;
 import static org.apache.synapse.unittest.Constants.TEST_CASE_INPUT_PROPERTY_VALUE;
 import static org.apache.synapse.unittest.Constants.TEST_CASE_INPUT_VARIABLE_NAME;
 import static org.apache.synapse.unittest.Constants.TEST_CASE_INPUT_VARIABLE_TYPE;
@@ -410,6 +412,11 @@ public class TestCasesMediator {
         try {
             for (Map<String, String> property : properties) {
                 String scope = property.get(TEST_CASE_INPUT_PROPERTY_SCOPE);
+                //The Property mediator converts the value into the type. Untyped values stay as Strings.
+                PropertyMediator propertyMediator = new PropertyMediator();
+                propertyMediator.setValue(property.get(TEST_CASE_INPUT_PROPERTY_VALUE),
+                        property.get(TEST_CASE_INPUT_PROPERTY_TYPE));
+                Object value = propertyMediator.getValue();
 
                 Axis2MessageContext axis2MessageContext = (Axis2MessageContext) messageContext;
                 org.apache.axis2.context.MessageContext axis2MessageCtx =
@@ -419,14 +426,12 @@ public class TestCasesMediator {
                 switch (scope) {
 
                     case INPUT_PROPERTY_SCOPE_DEFAULT:
-                        messageContext.setProperty(property.get(TEST_CASE_INPUT_PROPERTY_NAME),
-                                property.get(TEST_CASE_INPUT_PROPERTY_VALUE));
+                        messageContext.setProperty(property.get(TEST_CASE_INPUT_PROPERTY_NAME), value);
                         break;
 
                     case INPUT_PROPERTY_SCOPE_AXIS2:
                         //Setting Axis2 properties
-                        axis2MessageCtx.setProperty(property.get(TEST_CASE_INPUT_PROPERTY_NAME),
-                                property.get(TEST_CASE_INPUT_PROPERTY_VALUE));
+                        axis2MessageCtx.setProperty(property.get(TEST_CASE_INPUT_PROPERTY_NAME), value);
                         break;
 
                     case INPUT_PROPERTY_SCOPE_TRANSPORT:
@@ -449,8 +454,7 @@ public class TestCasesMediator {
                                     org.apache.axis2.context.MessageContext.TRANSPORT_HEADERS,
                                     headersMap);
                         }
-                        headersMap.put(property.get(TEST_CASE_INPUT_PROPERTY_NAME),
-                                property.get(TEST_CASE_INPUT_PROPERTY_VALUE));
+                        headersMap.put(property.get(TEST_CASE_INPUT_PROPERTY_NAME), value);
                         break;
 
                     default:
