@@ -530,6 +530,12 @@ public class PassThroughHttpSender extends AbstractHandler implements TransportS
             return;
         }
 
+        // Handle Http ETag revalidation. This must be decided before the response body is written to the pipe,
+        // since a 304 response has no entity and the pipe would never be consumed.
+        if (isNotModified(msgContext, sourceRequest)) {
+            prepareNotModifiedResponse(msgContext);
+        }
+
         SourceResponse sourceResponse = SourceResponseFactory.create(msgContext,
                 sourceRequest, sourceConfiguration);
         sourceResponse.checkResponseChunkDisable(msgContext);
@@ -640,6 +646,47 @@ public class PassThroughHttpSender extends AbstractHandler implements TransportS
             SourceContext.updateState(conn, ProtocolState.CLOSED);
             sourceConfiguration.getSourceConnections().shutDownConnection(conn, true);
         }
+    }
+
+    /**
+     * Checks whether the If-None-Match header of the request matches the ETag of the response.
+     *
+     * @param msgContext    The outgoing response message context
+     * @param sourceRequest The request received from the client
+     * @return true if the response should be sent as 304 Not Modified
+     */
+    private boolean isNotModified(MessageContext msgContext, SourceRequest sourceRequest) {
+        String ifNoneMatchHeader = sourceRequest.getHeaders().get(HttpHeaders.IF_NONE_MATCH);
+        Map headers = (Map) msgContext.getProperty(MessageContext.TRANSPORT_HEADERS);
+        if (ifNoneMatchHeader == null || headers == null) {
+            return false;
+        }
+        Object eTagHeader = headers.get(HttpHeaders.ETAG);
+        if (!(eTagHeader instanceof String)) {
+            return false;
+        }
+        for (String hashValue : ifNoneMatchHeader.split(",")) {
+            if (hashValue.trim().equals(eTagHeader)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Converts the response to a 304 Not Modified response without an entity body. If the backend response is
+     * still in the pipe it is drained, so that the target connection is not left waiting for a consumer.
+     *
+     * @param msgContext The outgoing response message context
+     * @throws AxisFault if an error occurs while discarding the backend response
+     */
+    private void prepareNotModifiedResponse(MessageContext msgContext) throws AxisFault {
+        RelayUtils.discardMessage(msgContext);
+        msgContext.setProperty(PassThroughConstants.HTTP_SC, HttpStatus.SC_NOT_MODIFIED);
+        msgContext.setProperty(PassThroughConstants.HTTP_SC_DESC, "Not Modified");
+        msgContext.setProperty(PassThroughConstants.SC_ACCEPTED, Boolean.FALSE);
+        msgContext.setProperty(PassThroughConstants.NO_ENTITY_BODY, Boolean.TRUE);
+        msgContext.setProperty(PassThroughConstants.MESSAGE_BUILDER_INVOKED, Boolean.TRUE);
     }
 
     /**
