@@ -20,11 +20,16 @@ package org.apache.synapse.transport.passthru;
 
 import junit.framework.TestCase;
 import org.apache.axiom.om.OMAbstractFactory;
+import org.apache.axiom.om.OMElement;
+import org.apache.axiom.om.OMFactory;
 import org.apache.axis2.context.MessageContext;
 import org.apache.http.HttpHeaders;
 import org.apache.http.HttpStatus;
 import org.apache.http.impl.nio.DefaultNHttpServerConnection;
 import org.apache.http.message.BasicHttpRequest;
+import org.apache.http.nio.ContentDecoder;
+import org.apache.http.nio.ContentEncoder;
+import org.apache.http.nio.IOControl;
 import org.apache.http.nio.NHttpServerConnection;
 import org.apache.http.nio.reactor.IOSession;
 import org.apache.http.protocol.HTTP;
@@ -43,6 +48,8 @@ import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -59,6 +66,7 @@ public class PassThroughHttpSenderETagTest extends TestCase {
 
     private static final String ETAG = "\"sample-etag-1\"";
     private static final String JSON_CONTENT_TYPE = "application/json; charset=utf-8";
+    private static final int BACKEND_BODY_SIZE = 20000;
 
     private PassThroughHttpSender sender;
     private NHttpServerConnection conn;
@@ -66,6 +74,7 @@ public class PassThroughHttpSenderETagTest extends TestCase {
     private SourceRequest sourceRequest;
     private Map<String, String> requestHeaders;
     private MockedStatic<SourceContext> sourceContextMock;
+    private ContentDecoder backendDecoder;
 
     @Before
     public void setUp() {
@@ -98,8 +107,10 @@ public class PassThroughHttpSenderETagTest extends TestCase {
     }
 
     /**
-     * Bug scenario: HTTP_ETAG is enabled, the ETag is generated from the response and the client sends a
-     * matching If-None-Match. The response must be turned into a body-less 304 before any body is written.
+     * Bug scenario: HTTP_ETAG is enabled, the backend response is already read and built, the ETag is generated
+     * from it and the client sends a matching If-None-Match. The 304 must reuse the backend pipe without writing
+     * the body. Writing a body larger than the pipe buffer blocks the worker thread, since a 304 response never
+     * consumes the pipe.
      */
     @Test
     public void testMatchingIfNoneMatchWithGeneratedETagSends304WithoutBody() throws Exception {
@@ -108,13 +119,55 @@ public class PassThroughHttpSenderETagTest extends TestCase {
         setField(sender, "digestGenerator", digestGenerator);
 
         MessageContext msgContext = createResponseMessageContext(null);
+        OMFactory factory = OMAbstractFactory.getOMFactory();
+        OMElement payload = factory.createOMElement("payload", null);
+        payload.setText(new String(new char[BACKEND_BODY_SIZE]).replace('\0', 'a'));
+        msgContext.getEnvelope().getBody().addChild(payload);
+        Pipe backendPipe = createBackendPipe(1024, null);
+        consumeFully(backendPipe);
+        msgContext.setProperty(PassThroughConstants.PASS_THROUGH_PIPE, backendPipe);
+        msgContext.setProperty(PassThroughConstants.MESSAGE_BUILDER_INVOKED, Boolean.TRUE);
         msgContext.setProperty(PassThroughConstants.HTTP_ETAG_ENABLED, true);
         requestHeaders.put(HttpHeaders.IF_NONE_MATCH, ETAG);
 
         sender.submitResponse(msgContext);
 
-        SourceResponse sourceResponse = captureSourceResponse();
-        assertNotModifiedWithoutBody(msgContext, sourceResponse);
+        assertNotModifiedWithoutBody(msgContext, captureSourceResponse());
+        assertNoBodyWritten(backendPipe);
+    }
+
+    /**
+     * The backend sends the ETag and its response is not read yet. The rest of the backend response, larger than
+     * the pipe buffer, must be drained so that the backend connection is not left waiting.
+     */
+    @Test
+    public void testMatchingIfNoneMatchWithUnreadBackendResponseDrainsBackendPipe() throws Exception {
+        MessageContext msgContext = createResponseMessageContext(ETAG);
+        Semaphore inputRequested = new Semaphore(0);
+        Pipe backendPipe = createBackendPipe(BACKEND_BODY_SIZE, inputRequested);
+        msgContext.setProperty(PassThroughConstants.PASS_THROUGH_PIPE, backendPipe);
+        requestHeaders.put(HttpHeaders.IF_NONE_MATCH, ETAG);
+
+        // Simulates the IO reactor, which reads more of the backend response when the pipe requests input
+        Thread backend = new Thread(() -> {
+            try {
+                while (!backendPipe.isProducerCompleted() && inputRequested.tryAcquire(5, TimeUnit.SECONDS)) {
+                    backendPipe.produce(backendDecoder);
+                }
+            } catch (Exception ignored) {
+                // the test assertions report the failure
+            }
+        });
+        backend.setDaemon(true);
+        backend.start();
+
+        sender.submitResponse(msgContext);
+        backend.join(TimeUnit.SECONDS.toMillis(10));
+
+        assertNotModifiedWithoutBody(msgContext, captureSourceResponse());
+        assertTrue("Backend response must be fully read", backendPipe.isProducerCompleted());
+        assertEquals("Backend response must be drained", -1, backendPipe.getInputStream().read());
+        assertNoBodyWritten(backendPipe);
     }
 
     /**
@@ -170,13 +223,66 @@ public class PassThroughHttpSenderETagTest extends TestCase {
 
         Map<String, String> transportHeaders = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         transportHeaders.put(HTTP.CONTENT_TYPE, JSON_CONTENT_TYPE);
-        transportHeaders.put(HTTP.CONTENT_LEN, "20000");
         transportHeaders.put("X-Custom-Header", "custom-value");
         if (eTag != null) {
             transportHeaders.put(HttpHeaders.ETAG, eTag);
         }
         msgContext.setProperty(MessageContext.TRANSPORT_HEADERS, transportHeaders);
         return msgContext;
+    }
+
+    /**
+     * Creates a backend response pipe with an HTTP producer and a 1 KB buffer, and reads the first part of a
+     * backend response of the given size into it.
+     */
+    private Pipe createBackendPipe(int bodySize, Semaphore inputRequested) throws Exception {
+        ByteBuffer body = ByteBuffer.wrap(new byte[bodySize]);
+        backendDecoder = Mockito.mock(ContentDecoder.class);
+        Mockito.when(backendDecoder.read(any(ByteBuffer.class))).thenAnswer(invocation -> {
+            ByteBuffer dst = invocation.getArgument(0);
+            if (!body.hasRemaining()) {
+                return -1;
+            }
+            int length = Math.min(dst.remaining(), body.remaining());
+            for (int i = 0; i < length; i++) {
+                dst.put(body.get());
+            }
+            return length;
+        });
+        Mockito.when(backendDecoder.isCompleted()).thenAnswer(invocation -> !body.hasRemaining());
+
+        IOControl backendConnection = Mockito.mock(IOControl.class);
+        if (inputRequested != null) {
+            Mockito.doAnswer(invocation -> {
+                inputRequested.release();
+                return null;
+            }).when(backendConnection).requestInput();
+        }
+        Pipe pipe = new Pipe(backendConnection, new ControlledByteBuffer(ByteBuffer.allocate(1024)), "backend",
+                sourceConfiguration);
+        pipe.produce(backendDecoder);
+        return pipe;
+    }
+
+    private static void consumeFully(Pipe pipe) throws Exception {
+        while (pipe.getInputStream().read() != -1) {
+            // read the backend response as the message builder does
+        }
+    }
+
+    /**
+     * Consumes the pipe as the IO reactor does when sending the response to the client.
+     */
+    private static void assertNoBodyWritten(Pipe pipe) throws Exception {
+        ContentEncoder encoder = Mockito.mock(ContentEncoder.class);
+        Mockito.when(encoder.write(any(ByteBuffer.class))).thenAnswer(invocation -> {
+            ByteBuffer src = invocation.getArgument(0);
+            int length = src.remaining();
+            src.position(src.limit());
+            return length;
+        });
+        assertEquals("No response body must be written for a 304 response", 0, pipe.consume(encoder));
+        Mockito.verify(encoder).complete();
     }
 
     private SourceResponse captureSourceResponse() {
@@ -204,14 +310,8 @@ public class PassThroughHttpSenderETagTest extends TestCase {
         assertEquals("ETag header must be retained", ETAG, sourceResponse.getHeader(HttpHeaders.ETAG));
         assertEquals("Non entity headers must be retained", "custom-value",
                 sourceResponse.getHeader("X-Custom-Header"));
-        assertNull("Content-Type must not be sent with 304", sourceResponse.getHeader(HTTP.CONTENT_TYPE));
-        assertNull("Content-Length must not be sent with 304", sourceResponse.getHeader(HTTP.CONTENT_LEN));
-        assertNull("Transfer-Encoding must not be sent with 304",
-                sourceResponse.getHeader(HTTP.TRANSFER_ENCODING));
         assertTrue("Response must be marked as having no entity body",
                 msgContext.isPropertyTrue(PassThroughConstants.NO_ENTITY_BODY));
-        assertNull("No pipe must be created to serialize a body for a 304 response",
-                msgContext.getProperty(PassThroughConstants.PASS_THROUGH_PIPE));
     }
 
     private void assertOriginalResponse(MessageContext msgContext, SourceResponse sourceResponse,

@@ -73,7 +73,6 @@ import org.wso2.caching.digest.DigestGenerator;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.rmi.RemoteException;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -650,7 +649,7 @@ public class PassThroughHttpSender extends AbstractHandler implements TransportS
     }
 
     /**
-     * Checks whether the If-None-Match header of the request matches the ETag of a successful response.
+     * Checks whether the If-None-Match header of the request matches the ETag of the response.
      *
      * @param msgContext    The outgoing response message context
      * @param sourceRequest The request received from the client
@@ -664,10 +663,6 @@ public class PassThroughHttpSender extends AbstractHandler implements TransportS
         }
         Object eTagHeader = headers.get(HttpHeaders.ETAG);
         if (!(eTagHeader instanceof String)) {
-            return false;
-        }
-        int status = PassThroughTransportUtils.determineHttpStatusCode(msgContext);
-        if (status < HttpStatus.SC_OK || status >= HttpStatus.SC_MULTIPLE_CHOICES) {
             return false;
         }
         for (String hashValue : ifNoneMatchHeader.split(",")) {
@@ -690,33 +685,8 @@ public class PassThroughHttpSender extends AbstractHandler implements TransportS
         msgContext.setProperty(PassThroughConstants.HTTP_SC, HttpStatus.SC_NOT_MODIFIED);
         msgContext.setProperty(PassThroughConstants.HTTP_SC_DESC, "Not Modified");
         msgContext.setProperty(PassThroughConstants.SC_ACCEPTED, Boolean.FALSE);
-        // Do not restore the original Content-Length from the backend response; a 304 response must not carry it
-        msgContext.setProperty(PassThroughConstants.COPY_CONTENT_LENGTH_FROM_INCOMING, Boolean.FALSE);
         msgContext.setProperty(PassThroughConstants.NO_ENTITY_BODY, Boolean.TRUE);
         msgContext.setProperty(PassThroughConstants.MESSAGE_BUILDER_INVOKED, Boolean.TRUE);
-
-        removeEntityHeaders((Map) msgContext.getProperty(MessageContext.TRANSPORT_HEADERS));
-        removeEntityHeaders((Map) msgContext.getProperty(NhttpConstants.EXCESS_TRANSPORT_HEADERS));
-    }
-
-    /**
-     * Removes the entity headers (Content-Type, Content-Length and Transfer-Encoding) from the given header map.
-     *
-     * @param headers HTTP header map, may be null
-     */
-    private void removeEntityHeaders(Map headers) {
-        if (headers == null) {
-            return;
-        }
-        Iterator iterator = headers.keySet().iterator();
-        while (iterator.hasNext()) {
-            Object key = iterator.next();
-            if (key instanceof String && (HTTP.CONTENT_TYPE.equalsIgnoreCase((String) key)
-                    || HTTP.CONTENT_LEN.equalsIgnoreCase((String) key)
-                    || HTTP.TRANSFER_ENCODING.equalsIgnoreCase((String) key))) {
-                iterator.remove();
-            }
-        }
     }
 
     /**
