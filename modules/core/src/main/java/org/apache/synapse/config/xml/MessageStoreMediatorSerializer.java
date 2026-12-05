@@ -81,6 +81,11 @@ public class MessageStoreMediatorSerializer extends AbstractMediatorSerializer {
             storeElem.addAttribute(sequenceAtt);
         }
 
+        String action = messageStoreMediator.getAction();
+        if (action != null) {
+            storeElem.addAttribute(fac.createOMAttribute("action", nullNS, action));
+        }
+
         serializeComments(storeElem, messageStoreMediator.getCommentsList());
 
         return storeElem;
