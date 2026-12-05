@@ -879,8 +879,8 @@ public class Axis2SynapseEnvironment implements SynapseEnvironment {
         Target targetForInboundPayload = (Target) response.getProperty(TARGET_FOR_INBOUND_PAYLOAD);
         String sourceMessageType = (String) response.getProperty(SOURCE_MESSAGE_TYPE);
         String originalMessageType = (String) response.getProperty(ORIGINAL_MESSAGE_TYPE);
-        boolean isSourceAvailable = (boolean) response.getProperty(IS_SOURCE_AVAILABLE);
-        boolean isTargetAvailable = (boolean) response.getProperty(IS_TARGET_AVAILABLE);
+        boolean isSourceAvailable = Boolean.TRUE.equals(response.getProperty(IS_SOURCE_AVAILABLE));
+        boolean isTargetAvailable = Boolean.TRUE.equals(response.getProperty(IS_TARGET_AVAILABLE));
         String originalContentType = (String) response.getProperty(ORIGINAL_CONTENT_TYPE);
         Map originalTransportHeaders = (Map) response.getProperty(ORIGINAL_TRANSPORT_HEADERS);
         Source sourceForResponsePayload;
