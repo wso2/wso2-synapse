@@ -26,6 +26,7 @@ import org.apache.commons.logging.LogFactory;
 import org.apache.synapse.unittest.testcase.data.classes.Artifact;
 import org.apache.synapse.unittest.testcase.data.classes.AssertEqual;
 import org.apache.synapse.unittest.testcase.data.classes.AssertNotNull;
+import org.apache.synapse.unittest.testcase.data.classes.MockDataService;
 import org.apache.synapse.unittest.testcase.data.classes.MockService;
 import org.apache.synapse.unittest.testcase.data.classes.RegistryResource;
 import org.apache.synapse.unittest.testcase.data.classes.ServiceResource;
@@ -48,6 +49,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import javax.xml.namespace.QName;
@@ -77,6 +79,19 @@ import static org.apache.synapse.unittest.Constants.REGISTRY_NAME;
 import static org.apache.synapse.unittest.Constants.REGISTRY_PATH;
 import static org.apache.synapse.unittest.Constants.REGISTRY_RESOURCES;
 import static org.apache.synapse.unittest.Constants.SERVICE_CONTEXT;
+import static org.apache.synapse.unittest.Constants.MOCK_SERVICE_TYPE;
+import static org.apache.synapse.unittest.Constants.MOCK_SERVICE_TYPE_DATA_SERVICE;
+import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_ERROR;
+import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_OPERATION;
+import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_OPERATION_NAME;
+import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_RESOURCE_METHOD;
+import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_RESOURCE_PATH;
+import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_PARAM;
+import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_PARAMS;
+import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_PAYLOAD;
+import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_REQUEST;
+import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_OPERATIONS;
+import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_RESPONSE;
 import static org.apache.synapse.unittest.Constants.SERVICE_NAME;
 import static org.apache.synapse.unittest.Constants.SERVICE_PORT;
 import static org.apache.synapse.unittest.Constants.SERVICE_RESOURCES;
@@ -89,7 +104,9 @@ import static org.apache.synapse.unittest.Constants.SERVICE_RESOURCE_REQUEST;
 import static org.apache.synapse.unittest.Constants.SERVICE_RESOURCE_RESPONSE;
 import static org.apache.synapse.unittest.Constants.SERVICE_RESOURCE_RESPONSE_CODE;
 import static org.apache.synapse.unittest.Constants.SERVICE_RESOURCE_SUBCONTEXT;
+import static org.apache.synapse.unittest.Constants.DATASOURCE_NAME_ELEMENT;
 import static org.apache.synapse.unittest.Constants.SUPPORTIVE_ARTIFACTS;
+import static org.apache.synapse.unittest.Constants.TYPE_DATASOURCE;
 import static org.apache.synapse.unittest.Constants.TEST_ARTIFACT;
 import static org.apache.synapse.unittest.Constants.TEST_CASE_ASSERTIONS;
 import static org.apache.synapse.unittest.Constants.TEST_CASE_ASSERTION_EQUALS;
@@ -227,6 +244,10 @@ class SynapseTestcaseDataReader {
             if (supportiveArtifactType.equals(TYPE_LOCAL_ENTRY)) {
                 supportiveArtifactNameOrKey
                         = artifact.getFirstElement().getAttributeValue(new QName(ARTIFACT_KEY_ATTRIBUTE));
+            } else if (supportiveArtifactType.equals(TYPE_DATASOURCE)) {
+                OMElement dataSourceName = artifact.getFirstElement()
+                        .getFirstChildWithName(new QName(DATASOURCE_NAME_ELEMENT));
+                supportiveArtifactNameOrKey = dataSourceName != null ? dataSourceName.getText().trim() : null;
             } else {
                 supportiveArtifactNameOrKey
                         = artifact.getFirstElement().getAttributeValue(new QName(NAME_ATTRIBUTE));
@@ -542,6 +563,10 @@ class SynapseTestcaseDataReader {
 
             while (iterator.hasNext()) {
                 OMElement mockServiceNode = (OMElement) (iterator.next());
+                if (isDataServiceMock(mockServiceNode)) {
+                    // data service mocks are applied to the deployed data service, not served as HTTP mocks
+                    continue;
+                }
                 MockService service = new MockService();
 
                 //Read service name child attribute from mock service node
@@ -612,6 +637,191 @@ class SynapseTestcaseDataReader {
 
         log.info("Mock service data from descriptor data read successfully");
         return mockServiceDataHolder;
+    }
+
+    /**
+     * Check whether a mock service entry is a data service mock, i.e. has {@code <type>dataservice</type>}.
+     */
+    private static boolean isDataServiceMock(OMElement mockServiceNode) {
+        OMElement typeNode = mockServiceNode.getFirstChildWithName(new QName("", MOCK_SERVICE_TYPE, ""));
+        return typeNode != null && MOCK_SERVICE_TYPE_DATA_SERVICE.equalsIgnoreCase(typeNode.getText().trim());
+    }
+
+    /**
+     * Read data service mocks from the descriptor data. Data service mocks are given under mock-services and are
+     * identified by {@code <type>dataservice</type>}. An operation can be mocked several times with different params.
+     * A call is answered by the mock whose params exactly match the params of the call. A mock without a request
+     * is the catch-all of the operation, used when no other mock matches.
+     * <pre>
+     * &lt;mock-service&gt;
+     *     &lt;service-name&gt;EmployeeDS&lt;/service-name&gt;
+     *     &lt;type&gt;dataservice&lt;/type&gt;
+     *     &lt;operations&gt;
+     *         &lt;operation&gt;
+     *             &lt;name&gt;addEmployee&lt;/name&gt;
+     *             &lt;request&gt;&lt;params&gt;&lt;param name="EmployeeNumber"&gt;1001&lt;/param&gt;&lt;/params&gt;&lt;/request&gt;
+     *             &lt;response&gt;&lt;error&gt;Duplicate entry '1001'&lt;/error&gt;&lt;/response&gt;
+     *         &lt;/operation&gt;
+     *         &lt;operation&gt;
+     *             &lt;name&gt;addEmployee&lt;/name&gt;
+     *             &lt;response/&gt;
+     *         &lt;/operation&gt;
+     *         &lt;operation&gt;
+     *             &lt;name&gt;getEmployee&lt;/name&gt;
+     *             &lt;response&gt;&lt;payload&gt;&lt;![CDATA[...]]&gt;&lt;/payload&gt;&lt;/response&gt;
+     *         &lt;/operation&gt;
+     *     &lt;/operations&gt;
+     * &lt;/mock-service&gt;
+     * </pre>
+     *
+     * @return data service mocks keyed by data service name
+     * @throws IOException if the mock data is invalid
+     */
+    Map<String, MockDataService> readAndStoreMockDataServiceData() throws IOException {
+        Map<String, MockDataService> mockDataServices = new LinkedHashMap<>();
+
+        OMElement mockServicesNode = importXMLFile.getFirstChildWithName(new QName("", MOCK_SERVICES, ""));
+        if (mockServicesNode == null) {
+            return mockDataServices;
+        }
+
+        Iterator<?> iterator = mockServicesNode.getChildElements();
+        while (iterator.hasNext()) {
+            OMElement mockDataServiceNode = (OMElement) iterator.next();
+            if (!isDataServiceMock(mockDataServiceNode)) {
+                continue;
+            }
+
+            OMElement serviceNameNode = mockDataServiceNode.getFirstChildWithName(new QName("", SERVICE_NAME, ""));
+            String serviceName = serviceNameNode != null ? serviceNameNode.getText().trim() : "";
+            if (serviceName.isEmpty()) {
+                throw new IOException("<" + SERVICE_NAME + "> is required in a data service mock");
+            }
+            if (mockDataServices.containsKey(serviceName)) {
+                throw new IOException("Data service " + serviceName + " is mocked more than once");
+            }
+            MockDataService mockDataService = new MockDataService(serviceName);
+
+            OMElement operationsNode =
+                    mockDataServiceNode.getFirstChildWithName(new QName("", MOCK_DATA_SERVICE_OPERATIONS, ""));
+            if (operationsNode != null) {
+                Iterator<?> operationIterator =
+                        operationsNode.getChildrenWithName(new QName("", MOCK_DATA_SERVICE_OPERATION, ""));
+                while (operationIterator.hasNext()) {
+                    readMockDataServiceOperation((OMElement) operationIterator.next(), mockDataService);
+                }
+            }
+            if (mockDataService.getOperations().isEmpty()) {
+                throw new IOException("No operations or resources are mocked for data service " + serviceName);
+            }
+            mockDataServices.put(serviceName, mockDataService);
+        }
+
+        log.info("Data service mock data from descriptor data read successfully");
+        return mockDataServices;
+    }
+
+    /**
+     * Read a mocked operation entry, i.e. one request / response pair of an operation or a resource. An operation
+     * is given by its name. A resource is given by its method and path, or by its request name.
+     */
+    private void readMockDataServiceOperation(OMElement operationNode, MockDataService mockDataService)
+            throws IOException {
+        String serviceName = mockDataService.getServiceName();
+        String operationName = childText(operationNode, MOCK_DATA_SERVICE_OPERATION_NAME);
+        String method = childText(operationNode, MOCK_DATA_SERVICE_RESOURCE_METHOD);
+        String path = childText(operationNode, MOCK_DATA_SERVICE_RESOURCE_PATH);
+        MockDataService.Operation mockedOperation;
+        if (!operationName.isEmpty()) {
+            if (!method.isEmpty() || !path.isEmpty()) {
+                throw new IOException("A mocked operation of data service " + serviceName + " cannot have both <"
+                        + MOCK_DATA_SERVICE_OPERATION_NAME + "> and <" + MOCK_DATA_SERVICE_RESOURCE_METHOD + ">/<"
+                        + MOCK_DATA_SERVICE_RESOURCE_PATH + ">");
+            }
+            mockedOperation = mockDataService.getOrCreateOperation(operationName);
+        } else if (!method.isEmpty() && !path.isEmpty()) {
+            mockedOperation = mockDataService.getOrCreateResource(method, path);
+        } else {
+            throw new IOException("<" + MOCK_DATA_SERVICE_OPERATION_NAME + "> of an operation, or <"
+                    + MOCK_DATA_SERVICE_RESOURCE_METHOD + "> and <" + MOCK_DATA_SERVICE_RESOURCE_PATH
+                    + "> of a resource are required for the mocked operations of data service " + serviceName);
+        }
+        String context = mockedOperation.getLabel() + " of data service " + serviceName;
+
+        // request: absent for the catch-all mock
+        Map<String, String> params = null;
+        OMElement requestNode = operationNode.getFirstChildWithName(new QName("", MOCK_DATA_SERVICE_REQUEST, ""));
+        if (requestNode != null) {
+            params = new LinkedHashMap<>();
+            OMElement paramsNode = requestNode.getFirstChildWithName(new QName("", MOCK_DATA_SERVICE_PARAMS, ""));
+            if (paramsNode != null) {
+                Iterator<?> paramIterator =
+                        paramsNode.getChildrenWithName(new QName("", MOCK_DATA_SERVICE_PARAM, ""));
+                while (paramIterator.hasNext()) {
+                    OMElement paramNode = (OMElement) paramIterator.next();
+                    String paramName = paramNode.getAttributeValue(new QName(NAME_ATTRIBUTE));
+                    if (paramName == null || paramName.trim().isEmpty()) {
+                        throw new IOException("'name' attribute is required for the params of mocked " + context);
+                    }
+                    paramName = paramName.trim();
+                    if (params.containsKey(paramName)) {
+                        throw new IOException("Param " + paramName + " is given more than once in a mock of "
+                                + context);
+                    }
+                    // the value is kept as written, as a case matches the params by their exact values
+                    params.put(paramName, paramNode.getText());
+                }
+            }
+        }
+
+        // response: absent or empty for an operation which succeeds without a result
+        String payload = null;
+        String error = null;
+        OMElement responseNode = operationNode.getFirstChildWithName(new QName("", MOCK_DATA_SERVICE_RESPONSE, ""));
+        if (responseNode != null) {
+            OMElement payloadNode =
+                    responseNode.getFirstChildWithName(new QName("", MOCK_DATA_SERVICE_PAYLOAD, ""));
+            OMElement errorNode = responseNode.getFirstChildWithName(new QName("", MOCK_DATA_SERVICE_ERROR, ""));
+            if (payloadNode != null && errorNode != null) {
+                throw new IOException("A mocked response of " + context + " cannot have both <"
+                        + MOCK_DATA_SERVICE_PAYLOAD + "> and <" + MOCK_DATA_SERVICE_ERROR + ">");
+            }
+            if (payloadNode != null) {
+                payload = readMockDataServicePayload(payloadNode);
+            }
+            if (errorNode != null) {
+                error = errorNode.getText().trim();
+                if (error.isEmpty()) {
+                    error = "Mocked error of " + context;
+                }
+            }
+        }
+
+        try {
+            mockedOperation.addCase(new MockDataService.Case(params, payload, error));
+        } catch (IllegalArgumentException e) {
+            throw new IOException(e.getMessage() + " in data service " + serviceName, e);
+        }
+    }
+
+    private static String childText(OMElement parent, String localName) {
+        OMElement child = parent.getFirstChildWithName(new QName("", localName, ""));
+        return child != null ? child.getText().trim() : "";
+    }
+
+    /**
+     * Read a mocked payload. The payload can be given as CDATA / escaped text or as inline XML.
+     *
+     * @param payloadNode mocked payload node
+     * @return payload XML, or null if the payload is empty
+     */
+    private static String readMockDataServicePayload(OMElement payloadNode) {
+        OMElement inlinePayload = payloadNode.getFirstElement();
+        if (inlinePayload != null) {
+            return inlinePayload.toString();
+        }
+        String payload = payloadNode.getText().trim();
+        return payload.isEmpty() ? null : payload;
     }
 
     /**

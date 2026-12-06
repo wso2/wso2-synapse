@@ -21,6 +21,9 @@ package org.apache.synapse.unittest.testcase.data.classes;
 import org.apache.synapse.unittest.testcase.data.holders.ArtifactData;
 import org.apache.synapse.unittest.testcase.data.holders.TestCaseData;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /**
  * Class responsible for holding artifact, test case and mock services data.
  *
@@ -29,6 +32,7 @@ public class SynapseTestCase {
 
     private ArtifactData artifacts;
     private TestCaseData testCases;
+    private Map<String, MockDataService> mockDataServices = new LinkedHashMap<>();
 
     /**
      * Get artifact data holder.
@@ -64,6 +68,24 @@ public class SynapseTestCase {
      */
     public void setTestCases(TestCaseData testCases) {
         this.testCases = testCases;
+    }
+
+    /**
+     * Get data service mocks keyed by data service name.
+     *
+     * @return data service mocks
+     */
+    public Map<String, MockDataService> getMockDataServices() {
+        return mockDataServices;
+    }
+
+    /**
+     * Set data service mocks keyed by data service name.
+     *
+     * @param mockDataServices data service mocks
+     */
+    public void setMockDataServices(Map<String, MockDataService> mockDataServices) {
+        this.mockDataServices = mockDataServices != null ? mockDataServices : new LinkedHashMap<>();
     }
 
 }

@@ -35,6 +35,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
 import java.util.HashMap;
@@ -85,6 +86,35 @@ public class UnitTestMockRegistry extends AbstractRegistry {
     }
 
     /**
+     * Add a resource with the given content under a registry key such as gov:/path/to/resource.
+     *
+     * @param registryKey registry key with a local, conf, gov or resources prefix
+     * @param content     resource content
+     * @param mediaType   media type of the content
+     * @return absolute registry path the resource is stored under, to be used with {@link #removeResource(String)}
+     */
+    public String addResourceByKey(String registryKey, String content, String mediaType) {
+        String resourcePath = getAbsolutePathToRegistry(registryKey);
+        if (resourcePath == null || resourcePath.equals(registryKey)) {
+            throw new IllegalArgumentException("Invalid registry key: " + registryKey);
+        }
+        RegistryResource resource = new RegistryResource();
+        resource.setArtifact(content);
+        resource.setMediaType(mediaType);
+        testMockRegistry.put(resourcePath, resource);
+        return resourcePath;
+    }
+
+    /**
+     * Remove a registry resource.
+     *
+     * @param resourcePath absolute registry path of the resource
+     */
+    public void removeResource(String resourcePath) {
+        testMockRegistry.remove(resourcePath);
+    }
+
+    /**
      * Clear registry resource map.
      */
     public void clearResources() {
@@ -112,8 +142,10 @@ public class UnitTestMockRegistry extends AbstractRegistry {
                 ByteArrayInputStream inputStream = new ByteArrayInputStream(sourceOfResource.getBytes());
 
                 try {
+                    // parse the characters directly. Encoding them with the platform charset breaks non ASCII content
+                    // when the platform charset is not the one the parser assumes (UTF-8)
                     XMLStreamReader parser = XMLInputFactory.newInstance().
-                            createXMLStreamReader(inputStream);
+                            createXMLStreamReader(new StringReader(sourceOfResource));
                     StAXOMBuilder builder = new StAXOMBuilder(parser);
                     omNode = builder.getDocumentElement();
 

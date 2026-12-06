@@ -24,6 +24,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.apache.synapse.config.SynapseConfiguration;
+import org.apache.synapse.unittest.testcase.data.classes.MockDataService;
 import org.apache.synapse.unittest.testcase.data.classes.RegistryResource;
 import org.apache.synapse.unittest.testcase.data.classes.SynapseTestCase;
 import org.apache.synapse.unittest.testcase.data.classes.TestCaseAssertionSummary;
@@ -137,6 +138,8 @@ public class RequestHandler implements Runnable {
             ArtifactData readArtifactData = synapseTestcaseDataReader.readAndStoreArtifactData();
             TestCaseData readTestCaseData = synapseTestcaseDataReader.readAndStoreTestCaseData();
             MockServiceData readMockServiceData = synapseTestcaseDataReader.readAndStoreMockServiceData();
+            Map<String, MockDataService> readMockDataServices =
+                    synapseTestcaseDataReader.readAndStoreMockDataServiceData();
 
             //configure connector resources if exists
             if (!readArtifactData.getConnectorResources().isEmpty()) {
@@ -164,6 +167,7 @@ public class RequestHandler implements Runnable {
             SynapseTestCase synapseTestCases = new SynapseTestCase();
             synapseTestCases.setArtifacts(readArtifactData);
             synapseTestCases.setTestCases(readTestCaseData);
+            synapseTestCases.setMockDataServices(readMockDataServices);
 
             return synapseTestCases;
 
@@ -186,14 +190,18 @@ public class RequestHandler implements Runnable {
         Map.Entry<Boolean, TestSuiteSummary> supportiveArtifactDeployment = new AbstractMap.SimpleEntry<>(false, null);
         Map.Entry<Boolean, TestSuiteSummary> testArtifactDeployment = new AbstractMap.SimpleEntry<>(false, null);
 
+        // mocks are validated against the supportive artifacts, so they are checked even when there are none
+        boolean hasMocks = !synapseTestCase.getMockDataServices().isEmpty();
+        boolean hasSupportiveArtifacts = synapseTestCase.getArtifacts().getSupportiveArtifactCount() > 0;
+
         //get results of supportive-artifact deployment if exists
-        if (synapseTestCase.getArtifacts().getSupportiveArtifactCount() > 0) {
+        if (hasSupportiveArtifacts || hasMocks) {
             log.info("Supportive artifacts deployment started");
             supportiveArtifactDeployment = agent.processSupportiveArtifacts(synapseTestCase, testSuiteSummary);
         }
 
         //check supportive-artifact deployment is success or not
-        if (supportiveArtifactDeployment.getKey() || synapseTestCase.getArtifacts().getSupportiveArtifactCount() == 0) {
+        if (supportiveArtifactDeployment.getKey() || (!hasSupportiveArtifacts && !hasMocks)) {
             log.info("Main test artifact deployment started");
             testSuiteSummary.setDeploymentStatus(Constants.PASSED_KEY);
             testArtifactDeployment = agent.processTestArtifact(synapseTestCase, testSuiteSummary);

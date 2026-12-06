@@ -40,6 +40,7 @@ import org.apache.synapse.deployers.SequenceDeployer;
 import org.apache.synapse.deployers.TemplateDeployer;
 import org.apache.synapse.mediators.base.SequenceMediator;
 import org.apache.synapse.mediators.template.TemplateMediator;
+import org.apache.synapse.unittest.testcase.data.classes.Artifact;
 import org.apache.synapse.unittest.testcase.data.classes.MediatorCoverage;
 import org.apache.synapse.unittest.testcase.data.classes.SynapseTestCase;
 import org.apache.synapse.unittest.testcase.data.classes.TestCase;
@@ -49,7 +50,11 @@ import org.jaxen.JaxenException;
 
 import java.io.IOException;
 import java.util.AbstractMap;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.Set;
 import javax.xml.namespace.QName;
@@ -57,6 +62,8 @@ import javax.xml.namespace.QName;
 import static org.apache.synapse.unittest.Constants.API_CONTEXT;
 import static org.apache.synapse.unittest.Constants.HTTP_KEY;
 import static org.apache.synapse.unittest.Constants.TYPE_API;
+import static org.apache.synapse.unittest.Constants.TYPE_DATASOURCE;
+import static org.apache.synapse.unittest.Constants.TYPE_DATA_SERVICE;
 import static org.apache.synapse.unittest.Constants.TYPE_ENDPOINT;
 import static org.apache.synapse.unittest.Constants.TYPE_LOCAL_ENTRY;
 import static org.apache.synapse.unittest.Constants.TYPE_PROXY;
@@ -78,6 +85,9 @@ class TestingAgent {
     private OMElement artifactNode = null;
     private String exception = null;
     private Map<String, String> deploymentStats = new HashMap<>();
+    // artifacts deployed through UnitTestArtifactDeployerRegistry, in deployment order
+    private List<ExternalDeployment> externalDeployments = new ArrayList<>();
+    private DataServiceArtifactDeployer dataServiceDeployer = null;
 
     /**
      * Check artifact type and pass the test-artifact data to the relevant deployment mechanism.
@@ -188,7 +198,17 @@ class TestingAgent {
                                                                     TestSuiteSummary testSuiteSummary) {
         boolean isArtifactDeployed = true;
 
-        for (int x = 0; x < synapseTestCase.getArtifacts().getSupportiveArtifactCount(); x++) {
+        try {
+            validateMockDataServices(synapseTestCase);
+        } catch (IOException e) {
+            log.error("Invalid data service mocks", e);
+            exception = CommonUtils.stackTraceToString(e);
+            testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
+            testSuiteSummary.setDeploymentException(exception);
+            return new AbstractMap.SimpleEntry<>(false, testSuiteSummary);
+        }
+
+        for (int x : getSupportiveArtifactDeploymentOrder(synapseTestCase)) {
             if (isArtifactDeployed) {
                 try {
                     //check artifact type and pass the artifact to the relevant deployment
@@ -199,6 +219,7 @@ class TestingAgent {
                     exception = CommonUtils.stackTraceToString(e);
                     testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
                     testSuiteSummary.setDeploymentException(exception);
+                    isArtifactDeployed = false;
                 }
             } else {
                 log.error(synapseTestCase.getArtifacts().getSupportiveArtifact(x).getArtifactType()
@@ -208,6 +229,49 @@ class TestingAgent {
         }
 
         return new AbstractMap.SimpleEntry<>(isArtifactDeployed, testSuiteSummary);
+    }
+
+    /**
+     * Every mocked data service must be deployed as a supportive artifact in the same test suite.
+     *
+     * @param synapseTestCase test cases data received from client
+     * @throws IOException if a mock refers to a data service which is not a supportive artifact
+     */
+    private void validateMockDataServices(SynapseTestCase synapseTestCase) throws IOException {
+        Set<String> dataServices = new HashSet<>();
+        for (int x = 0; x < synapseTestCase.getArtifacts().getSupportiveArtifactCount(); x++) {
+            Artifact supportiveArtifact = synapseTestCase.getArtifacts().getSupportiveArtifact(x);
+            if (TYPE_DATA_SERVICE.equals(supportiveArtifact.getArtifactType())) {
+                dataServices.add(supportiveArtifact.getArtifactNameOrKey());
+            }
+        }
+        for (String mockedService : synapseTestCase.getMockDataServices().keySet()) {
+            if (!dataServices.contains(mockedService)) {
+                throw new IOException("Mocked data service '" + mockedService
+                        + "' is not deployed as a supportive artifact");
+            }
+        }
+    }
+
+    /**
+     * Supportive artifacts are deployed in the order they are defined, except datasources which are deployed
+     * first since data services depend on them.
+     *
+     * @param synapseTestCase test cases data received from client
+     * @return indexes of the supportive artifacts in deployment order
+     */
+    private List<Integer> getSupportiveArtifactDeploymentOrder(SynapseTestCase synapseTestCase) {
+        List<Integer> dataSources = new ArrayList<>();
+        List<Integer> others = new ArrayList<>();
+        for (int x = 0; x < synapseTestCase.getArtifacts().getSupportiveArtifactCount(); x++) {
+            if (TYPE_DATASOURCE.equals(synapseTestCase.getArtifacts().getSupportiveArtifact(x).getArtifactType())) {
+                dataSources.add(x);
+            } else {
+                others.add(x);
+            }
+        }
+        dataSources.addAll(others);
+        return dataSources;
     }
 
     /**
@@ -270,9 +334,30 @@ class TestingAgent {
                 // Register template for coverage tracking
                 registerTemplateForCoverage(synapseConfiguration, key);
                 break;
-
+            case TYPE_DATA_SERVICE:
+                // data services are tracked and undeployed by the data service deployer, not in deploymentStats
+                key = getDataServiceDeployer().deploy(artifact, artifactNameOrKey,
+                        synapseTestCase.getMockDataServices().get(artifactNameOrKey));
+                return true;
             default:
-                throw new IOException("Undefined operation type for <test-artifact> given in unit testing agent");
+                UnitTestArtifactDeployer externalDeployer =
+                        UnitTestArtifactDeployerRegistry.getDeployer(supportiveArtifactType);
+                if (externalDeployer == null) {
+                    throw new IOException("Undefined artifact type '" + supportiveArtifactType
+                            + "' for <supportive-artifacts> given in unit testing agent");
+                }
+                try {
+                    key = externalDeployer.deploy(artifact, artifactNameOrKey);
+                } catch (IOException e) {
+                    throw e;
+                } catch (Exception e) {
+                    // the suite result shows only this message, so it carries the reason
+                    throw new IOException(supportiveArtifactType + " " + artifactNameOrKey + " deployment failed: "
+                            + e.getMessage(), e);
+                }
+                externalDeployments.add(new ExternalDeployment(externalDeployer, supportiveArtifactType, key));
+                log.info(key + " - " + supportiveArtifactType + " supportive artifact deployed successfully");
+                return true;
         }
 
         if (key.contains(artifactNameOrKey)) {
@@ -500,6 +585,8 @@ class TestingAgent {
 
         } catch (AxisFault e) {
             log.error("Error while undeploying the artifacts", e);
+        } finally {
+            undeployDataServicesAndExternalArtifacts();
         }
     }
 
@@ -617,4 +704,50 @@ class TestingAgent {
         }
     }
 
+    private DataServiceArtifactDeployer getDataServiceDeployer() {
+        if (dataServiceDeployer == null) {
+            SynapseConfiguration configuration = UnitTestingExecutor.getExecuteInstance().getSynapseConfiguration();
+            dataServiceDeployer = new DataServiceArtifactDeployer(configuration.getAxisConfiguration(),
+                    configuration.getRegistry());
+        }
+        return dataServiceDeployer;
+    }
+
+    /**
+     * Undeploy data services first and then the externally deployed artifacts (e.g. datasources) in the reverse
+     * order of deployment, since data services depend on datasources.
+     */
+    private void undeployDataServicesAndExternalArtifacts() {
+        if (dataServiceDeployer != null) {
+            dataServiceDeployer.undeployAll();
+        }
+        ListIterator<ExternalDeployment> iterator =
+                externalDeployments.listIterator(externalDeployments.size());
+        while (iterator.hasPrevious()) {
+            // the deployer that deployed the artifact undeploys it, even if the registry changed since
+            ExternalDeployment deployment = iterator.previous();
+            try {
+                deployment.deployer.undeploy(deployment.name);
+            } catch (Exception e) {
+                log.error("Error while undeploying " + deployment.type + " " + deployment.name, e);
+            }
+        }
+        externalDeployments.clear();
+    }
+
+    /**
+     * An artifact deployed through the deployer registered for its type, with the deployer that deployed it.
+     */
+    private static final class ExternalDeployment {
+
+        private final UnitTestArtifactDeployer deployer;
+        private final String type;
+        private final String name;
+
+        private ExternalDeployment(UnitTestArtifactDeployer deployer, String type, String name) {
+            this.deployer = deployer;
+            this.type = type;
+            this.name = name;
+        }
+    }
 }
