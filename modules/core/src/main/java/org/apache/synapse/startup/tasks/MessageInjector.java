@@ -39,11 +39,16 @@ import org.apache.synapse.MessageContext;
 import org.apache.synapse.SynapseConstants;
 import org.apache.synapse.SynapseException;
 import org.apache.synapse.SynapseHandler;
+import org.apache.synapse.aspects.ComponentType;
+import org.apache.synapse.aspects.flow.statistics.collectors.CloseEventCollector;
+import org.apache.synapse.aspects.flow.statistics.collectors.OpenEventCollector;
+import org.apache.synapse.aspects.flow.statistics.collectors.RuntimeStatisticCollector;
 import org.apache.synapse.core.SynapseEnvironment;
 import org.apache.synapse.core.axis2.Axis2SynapseEnvironment;
 import org.apache.synapse.debug.SynapseDebugManager;
 import org.apache.synapse.mediators.MediatorFaultHandler;
 import org.apache.synapse.mediators.base.SequenceMediator;
+import org.apache.synapse.startup.quartz.StartUpController;
 import org.apache.synapse.task.Task;
 import org.apache.synapse.util.PayloadHelper;
 import org.apache.synapse.util.logging.LoggingUtils;
@@ -517,6 +522,18 @@ public class MessageInjector implements Task, ManagedLifecycle {
 
     private void mediateMessageSequentially(MessageContext mc, SequenceMediator seq) {
 
+        // Open the TASK statistics event, so the TASK becomes the
+        // outer level span of the flow and the tracing scope gets cleaned up when it is closed.
+        boolean isStatisticsEnabled = false;
+        Integer statisticReportingIndex = null;
+        if (RuntimeStatisticCollector.isStatisticsEnabled()) {
+            StartUpController startUpController = (StartUpController) mc.getConfiguration().getStartup(name);
+            if (startUpController != null) {
+                isStatisticsEnabled = true;
+                statisticReportingIndex = OpenEventCollector.reportEntryEvent(mc, name,
+                        startUpController.getAspectConfiguration(), ComponentType.TASK);
+            }
+        }
         try {
             if (mc.getEnvironment().isDebuggerEnabled()) {
                 SynapseDebugManager debugManager = mc.getEnvironment().getSynapseDebugManager();
@@ -554,6 +571,9 @@ public class MessageInjector implements Task, ManagedLifecycle {
                 mc.getServiceLog().error(msg, e);
             }
         } finally {
+            if (isStatisticsEnabled) {
+                CloseEventCollector.tryEndFlow(mc, name, ComponentType.TASK, statisticReportingIndex, false);
+            }
             if (mc.getEnvironment().isDebuggerEnabled()) {
                 SynapseDebugManager debugManager = mc.getEnvironment().getSynapseDebugManager();
                 debugManager.advertiseMediationFlowTerminatePoint(mc);
