@@ -61,8 +61,12 @@ public class OAuthConfiguredHTTPEndpoint extends HTTPEndpoint {
             boolean isMessageBuildingDisabled = Boolean.parseBoolean(synCtx.getEnvironment().getSynapseConfiguration().
                     getProperty(AuthConstants.OAUTH_RETRY_MESSAGE_BUILDING_DISABLED));
             if (!isMessageBuildingDisabled) {
-                // Clone the original MessageContext and save it to do a retry after a token refresh
-                MessageContext cloneMessageContext = MessageHelper.cloneMessageContext(synCtx);
+                boolean isCorrelationIdPreserved = Boolean.parseBoolean(synCtx.getEnvironment()
+                        .getSynapseConfiguration().getProperty(AuthConstants.OAUTH_RETRY_PRESERVE_CORRELATION_ID));
+                // Clone the original MessageContext and save it to do a retry after a token refresh. When configured,
+                // the clone keeps the request's correlation ID, so the retried response reports the same ID.
+                MessageContext cloneMessageContext = MessageHelper.cloneMessageContext(synCtx, true, true, false,
+                        !isCorrelationIdPreserved);
                 // Hand the clone to this send's callback, so it is released together with the callback.
                 synCtx.setProperty(AuthConstants.OAUTH_CACHED_MESSAGE_CONTEXT, cloneMessageContext);
             }

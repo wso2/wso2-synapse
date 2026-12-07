@@ -116,6 +116,10 @@ public class AuthConstants {
     //Disable message building for oauth secured endpoint token generation
     public static final String OAUTH_RETRY_MESSAGE_BUILDING_DISABLED = "synapse.endpoint.http.oauth.token.retry.message.building.disabled";
 
+    //Preserve the request's correlation ID on the message context cloned for the oauth token refresh retry
+    public static final String OAUTH_RETRY_PRESERVE_CORRELATION_ID =
+            "synapse.endpoint.http.oauth.retry.preserve.correlation.id";
+
     public static final String HTTPS_PROTOCOL = "https";
 
     // Message property that hands the request clone cached for a token refresh retry to the callback of the send.
