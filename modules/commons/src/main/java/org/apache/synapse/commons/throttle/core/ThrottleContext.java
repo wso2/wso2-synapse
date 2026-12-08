@@ -339,15 +339,17 @@ public abstract class ThrottleContext {
     }
 
     private void initDataHolder() {
-        if (configctx != null) {
-            if (dataHolder == null) {
-                dataHolder = (ThrottleDataHolder) configctx.getPropertyNonReplicable(ThrottleConstants.THROTTLE_INFO_KEY);
-                synchronized (configctx) {
-                    if (dataHolder == null) {
-                        dataHolder = new ThrottleDataHolder();
-                        configctx.setNonReplicableProperty(ThrottleConstants.THROTTLE_INFO_KEY, dataHolder);
-                    }
+        if (configctx != null && dataHolder == null) {
+            // Read and publish the shared holder under the lock, so that contexts initialised concurrently
+            // all use the instance stored in the configuration context instead of replacing it.
+            synchronized (configctx) {
+                ThrottleDataHolder holder =
+                        (ThrottleDataHolder) configctx.getPropertyNonReplicable(ThrottleConstants.THROTTLE_INFO_KEY);
+                if (holder == null) {
+                    holder = new ThrottleDataHolder();
+                    configctx.setNonReplicableProperty(ThrottleConstants.THROTTLE_INFO_KEY, holder);
                 }
+                dataHolder = holder;
             }
         }
     }
