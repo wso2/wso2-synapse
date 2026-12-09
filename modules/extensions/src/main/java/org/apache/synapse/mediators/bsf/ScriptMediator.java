@@ -1,7 +1,7 @@
 /*
- * Copyright (c) 2017, WSO2 Inc. (http://www.wso2.org) All Rights Reserved.
+ * Copyright (c) 2017-2026, Choreo Labs LLC. (https://choreolabs.com).
  *
- * WSO2 Inc. licenses this file to you under the Apache License,
+ * Choreo Labs licenses this file to you under the Apache License,
  * Version 2.0 (the "License"); you may not use this file except
  * in compliance with the License.
  * You may obtain a copy of the License at
@@ -11,7 +11,7 @@
  * Unless required by applicable law or agreed to in writing,
  * software distributed under the License is distributed on an
  * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
+ * KIND, either express or implied.  See the License for the
  * specific language governing permissions and limitations
  * under the License.
  */
@@ -49,9 +49,6 @@ import org.apache.synapse.mediators.eip.EIPUtils;
 import org.apache.synapse.mediators.v2.Utils;
 import org.apache.synapse.mediators.v2.ext.InputArgument;
 import org.graalvm.polyglot.Context;
-import org.graalvm.polyglot.Engine;
-import org.graalvm.polyglot.PolyglotException;
-import org.graalvm.polyglot.Source;
 import org.jetbrains.annotations.NotNull;
 import org.mozilla.javascript.ClassShutter;
 import org.mozilla.javascript.ContextFactory;
@@ -151,15 +148,10 @@ public class ScriptMediator extends AbstractMediator {
      */
     private CompiledScript compiledScript;
     /**
-     * The source of an inline GraalJS script
+     * The source, engine and context configuration of an inline GraalJS script. Only set for GraalJS, so that the
+     * GraalVM polyglot classes are not needed to load this mediator for other languages.
      */
-    private Source inlineGraalSource;
-    /**
-     * Engine and context configuration used to run an inline GraalJS script. Contexts sharing an engine must share
-     * the same host access configuration, so the builder is created once.
-     */
-    private Engine inlineGraalEngine;
-    private Context.Builder inlineGraalContextBuilder;
+    private GraalInlineScript inlineGraalScript;
     /**
      * The BSF helper to convert between the XML representations used by Java
      * and the scripting language
@@ -533,7 +525,7 @@ public class ScriptMediator extends AbstractMediator {
      * @throws ScriptException for any errors when running the script
      */
     private Object mediateForInlineGraalScript(MessageContext synCtx) throws ScriptException {
-        Context context = inlineGraalContextBuilder.build();
+        Context context = inlineGraalScript.newContext();
         ScriptMessageContext scriptMC = getScriptMessageContext(synCtx, xmlHelper, context);
         processJSONPayload(synCtx, scriptMC);
 
@@ -547,12 +539,7 @@ public class ScriptMediator extends AbstractMediator {
         scriptMessageContexts.add(scriptMC);
         Object scriptMCView = Proxy.newProxyInstance(GraalScriptMessageContext.class.getClassLoader(),
                 new Class<?>[]{GraalScriptMessageContext.class}, new WeakDelegationHandler(scriptMC));
-        try {
-            context.eval("js", "this").putMember(MC_VAR_NAME, scriptMCView);
-            return context.eval(inlineGraalSource).as(Object.class);
-        } catch (PolyglotException e) {
-            throw new ScriptException(e);
-        }
+        return inlineGraalScript.eval(context, scriptMCView);
     }
 
     /**
@@ -665,10 +652,7 @@ public class ScriptMediator extends AbstractMediator {
                 }
                 compiledScript = ((Compilable) scriptEngine).compile(scriptSourceCode);
                 if (language.equals(JAVA_SCRIPT) || language.equals(GRAAL_JAVA_SCRIPT) || language.equals(MJS_JAVA_SCRIPT)) {
-                    inlineGraalSource = Source.create("js", scriptSourceCode);
-                    inlineGraalEngine = Engine.newBuilder().allowExperimentalOptions(true).build();
-                    inlineGraalContextBuilder = AccessControlUtils.createSecureGraalContext(classAccessControlConfig)
-                            .engine(inlineGraalEngine);
+                    inlineGraalScript = new GraalInlineScript(scriptSourceCode, classAccessControlConfig);
                 }
             } else {
                 // do nothing. If the script engine doesn't support Compilable then
