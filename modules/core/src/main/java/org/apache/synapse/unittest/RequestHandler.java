@@ -194,53 +194,61 @@ public class RequestHandler implements Runnable {
         boolean hasMocks = !synapseTestCase.getMockDataServices().isEmpty();
         boolean hasSupportiveArtifacts = synapseTestCase.getArtifacts().getSupportiveArtifactCount() > 0;
 
-        //get results of supportive-artifact deployment if exists
-        if (hasSupportiveArtifacts || hasMocks) {
-            log.info("Supportive artifacts deployment started");
-            supportiveArtifactDeployment = agent.processSupportiveArtifacts(synapseTestCase, testSuiteSummary);
-        }
+        // the artifacts are undeployed even if the suite fails unexpectedly, as datasources and their JNDI names
+        // are shared by the whole server
+        try {
+            //get results of supportive-artifact deployment if exists
+            if (hasSupportiveArtifacts || hasMocks) {
+                log.info("Supportive artifacts deployment started");
+                supportiveArtifactDeployment = agent.processSupportiveArtifacts(synapseTestCase, testSuiteSummary);
+            }
 
-        //check supportive-artifact deployment is success or not
-        if (supportiveArtifactDeployment.getKey() || (!hasSupportiveArtifacts && !hasMocks)) {
-            log.info("Main test artifact deployment started");
-            testSuiteSummary.setDeploymentStatus(Constants.PASSED_KEY);
-            testArtifactDeployment = agent.processTestArtifact(synapseTestCase, testSuiteSummary);
+            //check supportive-artifact deployment is success or not
+            if (supportiveArtifactDeployment.getKey() || (!hasSupportiveArtifacts && !hasMocks)) {
+                log.info("Main test artifact deployment started");
+                testSuiteSummary.setDeploymentStatus(Constants.PASSED_KEY);
+                testArtifactDeployment = agent.processTestArtifact(synapseTestCase, testSuiteSummary);
 
-        } else if (!supportiveArtifactDeployment.getKey() &&
-                supportiveArtifactDeployment.getValue().getDeploymentException() != null) {
-            testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
+            } else if (!supportiveArtifactDeployment.getKey() &&
+                    supportiveArtifactDeployment.getValue().getDeploymentException() != null) {
+                testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
 
-        } else {
-            testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
-            testSuiteSummary.setDescription("Supportive artifact deployment failed");
-        }
+            } else {
+                testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
+                testSuiteSummary.setDescription("Supportive artifact deployment failed");
+            }
 
-        //check test-artifact deployment is success or not
-        if (testArtifactDeployment.getKey()) {
+            //check test-artifact deployment is success or not
+            if (testArtifactDeployment.getKey()) {
 
-            log.info("Synapse testing agent ready to mediate test cases through deployments");
-            //performs test cases through the deployed synapse configuration
-            agent.processTestCases(synapseTestCase, testSuiteSummary);
+                log.info("Synapse testing agent ready to mediate test cases through deployments");
+                //performs test cases through the deployed synapse configuration
+                agent.processTestCases(synapseTestCase, testSuiteSummary);
             
-            //generate mediator coverage report
-            log.info("Generating mediator coverage report");
-            agent.generateCoverageReport(testSuiteSummary);
+                //generate mediator coverage report
+                log.info("Generating mediator coverage report");
+                agent.generateCoverageReport(testSuiteSummary);
 
-        } else if (testArtifactDeployment.getValue() != null) {
-            testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
-        } else {
-            testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
-            testSuiteSummary.setDescription("test artifact deployment failed");
-        }
-
-        //undeploy all the deployed artifacts
-        agent.artifactUndeployer();
-        ConfigModifier.unitTestMockEndpointMap.clear();
-        UnitTestingExecutor.getExecuteInstance().getSynapseConfiguration().
-                setProperty(Constants.IS_RUNNING_AS_UNIT_TEST, "false");
+            } else if (testArtifactDeployment.getValue() != null) {
+                testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
+            } else {
+                testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
+                testSuiteSummary.setDescription("test artifact deployment failed");
+            }
+        } finally {
+            //undeploy all the deployed artifacts. The rest of the cleanup is done even if it fails
+            try {
+                agent.artifactUndeployer();
+            } catch (RuntimeException e) {
+                log.error("Error while undeploying the test artifacts", e);
+            }
+            ConfigModifier.unitTestMockEndpointMap.clear();
+            UnitTestingExecutor.getExecuteInstance().getSynapseConfiguration().
+                    setProperty(Constants.IS_RUNNING_AS_UNIT_TEST, "false");
         
-        //clear coverage tracker
-        MediatorRegistry.getInstance().clear();
+            //clear coverage tracker
+            MediatorRegistry.getInstance().clear();
+        }
     }
 
     /**

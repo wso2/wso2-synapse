@@ -29,10 +29,15 @@ import java.util.ArrayList;
 import java.util.Hashtable;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import javax.naming.CommunicationException;
 import javax.naming.Context;
 import javax.naming.InitialContext;
 import javax.naming.NameNotFoundException;
 import javax.naming.NamingException;
+import javax.naming.NoInitialContextException;
+import javax.naming.ServiceUnavailableException;
 import javax.xml.namespace.QName;
 
 /**
@@ -68,6 +73,20 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
     private static final QName ATTR_ENCRYPTED = new QName("encrypted");
     private static final QName ATTR_USE_DATA_SOURCE_FACTORY = new QName("useDataSourceFactory");
 
+    /**
+     * Test suites run in parallel when the agent serves several clients. The checks that the name and the JNDI name
+     * are free and the add of the datasource are one step for all of them, so two suites cannot both pass the checks
+     * and then replace each other's JNDI binding. Datasources the server deploys itself are not coordinated with it.
+     * The repository itself registers one datasource at a time, so the lock adds no wait between adds.
+     */
+    private static final Object REPOSITORY_LOCK = new Object();
+
+    /**
+     * The meta info of each datasource deployed by a test, by name. The repository replaces a datasource when the
+     * server deploys one of the same name, so a datasource is undeployed only while it is still the test's one.
+     */
+    private static final Map<String, Object> DEPLOYED = new ConcurrentHashMap<>();
+
     @Override
     public String deploy(OMElement artifact, String artifactName) throws Exception {
         OMElement dataSourceElement = artifact.cloneOMElement();
@@ -86,38 +105,73 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
         }
 
         Object repository = getRepository();
-        if (invoke(repository, "getDataSource", new Class[]{String.class}, name) != null) {
-            throw new IllegalStateException("A datasource named '" + name + "' already exists in the server");
+        // the repository registers datasources while holding its own monitor, so holding it too keeps the server
+        // from deploying a datasource of the same name or JNDI name between the checks and the add
+        synchronized (REPOSITORY_LOCK) {
+            synchronized (repository) {
+                if (invoke(repository, "getDataSource", new Class[]{String.class}, name) != null) {
+                    throw new IllegalStateException("A datasource named '" + name + "' already exists in the server");
+                }
+                // the repository binds the JNDI name with rebind and unbinds it on undeploy. A name bound by the
+                // server would be replaced and then removed, so the datasource is deployed only if the name is free
+                String freeJndiName = checkJndiNameIsFree(metaInfo, name);
+                try {
+                    invoke(repository, "addDataSource", new Class[]{metaInfo.getClass()}, metaInfo);
+                } catch (Exception e) {
+                    // the repository may have bound the name before failing. The name was free, so it is the test's
+                    unbindQuietly(metaInfo, freeJndiName);
+                    throw e;
+                }
+                DEPLOYED.put(name, metaInfo);
+            }
         }
-        // the repository binds the JNDI name with rebind and unbinds it on undeploy. A name bound by the server
-        // would be replaced and then removed, so the datasource is deployed only if the name is free
-        checkJndiNameIsFree(metaInfo, name);
-        invoke(repository, "addDataSource", new Class[]{metaInfo.getClass()}, metaInfo);
         log.info("Datasource " + name + " deployed for unit testing");
         return name;
     }
 
     @Override
     public void undeploy(String deployedName) throws Exception {
+        Object deployed = DEPLOYED.get(deployedName);
+        if (deployed == null) {
+            return;
+        }
         Object repository = getRepository();
-        if (invoke(repository, "getDataSource", new Class[]{String.class}, deployedName) != null) {
-            invoke(repository, "deleteDataSource", new Class[]{String.class}, deployedName);
+        boolean replaced;
+        synchronized (REPOSITORY_LOCK) {
+            // the repository registers datasources while holding its own monitor, so the server cannot replace the
+            // datasource between the check and the delete
+            synchronized (repository) {
+                Object current = invoke(repository, "getDataSource", new Class[]{String.class}, deployedName);
+                replaced = current != null && invoke(current, "getDSMInfo") != deployed;
+                if (current != null && !replaced) {
+                    invoke(repository, "deleteDataSource", new Class[]{String.class}, deployedName);
+                }
+            }
+        }
+        DEPLOYED.remove(deployedName, deployed);
+        if (replaced) {
+            log.warn("Datasource " + deployedName + " of the test was replaced by a datasource of the server, which "
+                    + "is not undeployed");
+        } else {
             log.info("Datasource " + deployedName + " undeployed");
         }
     }
 
     /**
-     * Fail if the JNDI name of the datasource is already bound, e.g. by a datasource of the server. The name is
-     * looked up in the same context the repository binds it in.
+     * Fail if the JNDI name of the datasource is already bound, e.g. by a datasource of the server, or if the lookup
+     * cannot tell whether it is. The name is looked up in the same context the repository binds it in.
+     *
+     * @return the JNDI name if it is verified to be free, or null if the datasource has no JNDI name or the naming
+     * provider is not available
      */
-    private void checkJndiNameIsFree(Object metaInfo, String dataSourceName) throws Exception {
+    private String checkJndiNameIsFree(Object metaInfo, String dataSourceName) throws Exception {
         Object jndiConfig = invoke(metaInfo, "getJndiConfig");
         if (jndiConfig == null) {
-            return;
+            return null;
         }
         String jndiName = (String) invoke(jndiConfig, "getName");
         if (jndiName == null || jndiName.trim().isEmpty()) {
-            return;
+            return null;
         }
         Hashtable<?, ?> environment = (Hashtable<?, ?>) invoke(jndiConfig, "extractHashtableEnv");
         Context context = null;
@@ -126,11 +180,17 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
             context.lookup(jndiName);
         } catch (NameNotFoundException e) {
             // the name is free
-            return;
+            return jndiName;
+        } catch (NoInitialContextException | CommunicationException | ServiceUnavailableException e) {
+            // the repository cannot bind the name either while the provider is not available, so it registers the
+            // datasource with an error status and without the binding, as it does for a CApp datasource
+            log.warn("The naming provider of datasource " + dataSourceName + " is not available, so its JNDI name "
+                    + jndiName + " is not bound: " + e);
+            return null;
         } catch (NamingException e) {
-            // the repository binds the name in the same context, and reports it if it cannot
-            log.debug("Could not look up JNDI name " + jndiName + " of datasource " + dataSourceName, e);
-            return;
+            // e.g. the name is bound to an object which cannot be created: only a name which is not found is free
+            throw new IllegalStateException("Could not verify that the JNDI name '" + jndiName + "' of datasource '"
+                    + dataSourceName + "' is not bound in the server: " + e, e);
         } finally {
             if (context != null) {
                 try {
@@ -142,6 +202,31 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
         }
         throw new IllegalStateException("The JNDI name '" + jndiName + "' of datasource '" + dataSourceName
                 + "' is already bound in the server. Use a JNDI name which only the test uses");
+    }
+
+    /**
+     * Unbind the JNDI name of a datasource whose add failed. Best effort: the add has already failed.
+     */
+    private void unbindQuietly(Object metaInfo, String jndiName) {
+        if (jndiName == null) {
+            return;
+        }
+        Context context = null;
+        try {
+            Object jndiConfig = invoke(metaInfo, "getJndiConfig");
+            context = new InitialContext((Hashtable<?, ?>) invoke(jndiConfig, "extractHashtableEnv"));
+            context.unbind(jndiName);
+        } catch (Exception e) {
+            log.warn("Could not unbind JNDI name " + jndiName + " of a datasource which failed to deploy", e);
+        } finally {
+            if (context != null) {
+                try {
+                    context.close();
+                } catch (NamingException e) {
+                    log.debug("Error while closing the JNDI context", e);
+                }
+            }
+        }
     }
 
     private Object getRepository() throws Exception {
@@ -287,6 +372,9 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
             Throwable cause = e.getCause();
             if (cause instanceof Exception) {
                 throw (Exception) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
             }
             throw e;
         }

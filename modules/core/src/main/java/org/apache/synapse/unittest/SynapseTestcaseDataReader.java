@@ -19,6 +19,7 @@
 package org.apache.synapse.unittest;
 
 import org.apache.axiom.om.OMElement;
+import org.apache.axiom.om.OMText;
 import org.apache.axiom.om.util.AXIOMUtil;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
@@ -692,8 +693,7 @@ class SynapseTestcaseDataReader {
                 continue;
             }
 
-            OMElement serviceNameNode = mockDataServiceNode.getFirstChildWithName(new QName("", SERVICE_NAME, ""));
-            String serviceName = serviceNameNode != null ? serviceNameNode.getText().trim() : "";
+            String serviceName = childText(mockDataServiceNode, SERVICE_NAME, "a data service mock");
             if (serviceName.isEmpty()) {
                 throw new IOException("<" + SERVICE_NAME + "> is required in a data service mock");
             }
@@ -702,8 +702,8 @@ class SynapseTestcaseDataReader {
             }
             MockDataService mockDataService = new MockDataService(serviceName);
 
-            OMElement operationsNode =
-                    mockDataServiceNode.getFirstChildWithName(new QName("", MOCK_DATA_SERVICE_OPERATIONS, ""));
+            OMElement operationsNode = singleChild(mockDataServiceNode, MOCK_DATA_SERVICE_OPERATIONS,
+                    "the mock of data service " + serviceName);
             if (operationsNode != null) {
                 Iterator<?> operationIterator =
                         operationsNode.getChildrenWithName(new QName("", MOCK_DATA_SERVICE_OPERATION, ""));
@@ -728,9 +728,10 @@ class SynapseTestcaseDataReader {
     private void readMockDataServiceOperation(OMElement operationNode, MockDataService mockDataService)
             throws IOException {
         String serviceName = mockDataService.getServiceName();
-        String operationName = childText(operationNode, MOCK_DATA_SERVICE_OPERATION_NAME);
-        String method = childText(operationNode, MOCK_DATA_SERVICE_RESOURCE_METHOD);
-        String path = childText(operationNode, MOCK_DATA_SERVICE_RESOURCE_PATH);
+        String mockContext = "a mocked operation of data service " + serviceName;
+        String operationName = childText(operationNode, MOCK_DATA_SERVICE_OPERATION_NAME, mockContext);
+        String method = childText(operationNode, MOCK_DATA_SERVICE_RESOURCE_METHOD, mockContext);
+        String path = childText(operationNode, MOCK_DATA_SERVICE_RESOURCE_PATH, mockContext);
         MockDataService.Operation mockedOperation;
         if (!operationName.isEmpty()) {
             if (!method.isEmpty() || !path.isEmpty()) {
@@ -750,10 +751,10 @@ class SynapseTestcaseDataReader {
 
         // request: absent for the catch-all mock
         Map<String, String> params = null;
-        OMElement requestNode = operationNode.getFirstChildWithName(new QName("", MOCK_DATA_SERVICE_REQUEST, ""));
+        OMElement requestNode = singleChild(operationNode, MOCK_DATA_SERVICE_REQUEST, "a mock of " + context);
         if (requestNode != null) {
             params = new LinkedHashMap<>();
-            OMElement paramsNode = requestNode.getFirstChildWithName(new QName("", MOCK_DATA_SERVICE_PARAMS, ""));
+            OMElement paramsNode = singleChild(requestNode, MOCK_DATA_SERVICE_PARAMS, "a mock of " + context);
             if (paramsNode != null) {
                 Iterator<?> paramIterator =
                         paramsNode.getChildrenWithName(new QName("", MOCK_DATA_SERVICE_PARAM, ""));
@@ -777,17 +778,16 @@ class SynapseTestcaseDataReader {
         // response: absent or empty for an operation which succeeds without a result
         String payload = null;
         String error = null;
-        OMElement responseNode = operationNode.getFirstChildWithName(new QName("", MOCK_DATA_SERVICE_RESPONSE, ""));
+        OMElement responseNode = singleChild(operationNode, MOCK_DATA_SERVICE_RESPONSE, "a mock of " + context);
         if (responseNode != null) {
-            OMElement payloadNode =
-                    responseNode.getFirstChildWithName(new QName("", MOCK_DATA_SERVICE_PAYLOAD, ""));
-            OMElement errorNode = responseNode.getFirstChildWithName(new QName("", MOCK_DATA_SERVICE_ERROR, ""));
+            OMElement payloadNode = singleChild(responseNode, MOCK_DATA_SERVICE_PAYLOAD, "a mock of " + context);
+            OMElement errorNode = singleChild(responseNode, MOCK_DATA_SERVICE_ERROR, "a mock of " + context);
             if (payloadNode != null && errorNode != null) {
                 throw new IOException("A mocked response of " + context + " cannot have both <"
                         + MOCK_DATA_SERVICE_PAYLOAD + "> and <" + MOCK_DATA_SERVICE_ERROR + ">");
             }
             if (payloadNode != null) {
-                payload = readMockDataServicePayload(payloadNode);
+                payload = readMockDataServicePayload(payloadNode, context);
             }
             if (errorNode != null) {
                 error = errorNode.getText().trim();
@@ -804,20 +804,52 @@ class SynapseTestcaseDataReader {
         }
     }
 
-    private static String childText(OMElement parent, String localName) {
-        OMElement child = parent.getFirstChildWithName(new QName("", localName, ""));
+    private static String childText(OMElement parent, String localName, String context) throws IOException {
+        OMElement child = singleChild(parent, localName, context);
         return child != null ? child.getText().trim() : "";
     }
 
     /**
-     * Read a mocked payload. The payload can be given as CDATA / escaped text or as inline XML.
+     * The child element with the given name, or null if there is none. A mock is read from these elements, so a
+     * repeated one is an error rather than ignored.
+     */
+    private static OMElement singleChild(OMElement parent, String localName, String context) throws IOException {
+        Iterator<?> children = parent.getChildrenWithName(new QName("", localName, ""));
+        OMElement child = children.hasNext() ? (OMElement) children.next() : null;
+        if (children.hasNext()) {
+            throw new IOException("<" + localName + "> is given more than once in " + context);
+        }
+        return child;
+    }
+
+    /**
+     * Read a mocked payload. The payload can be given as CDATA / escaped text or as inline XML. A data service
+     * returns one element, so inline XML must have one root element and no text outside it.
      *
      * @param payloadNode mocked payload node
+     * @param context     the mocked operation, for error messages
      * @return payload XML, or null if the payload is empty
+     * @throws IOException if inline XML has more than one root element or text outside it
      */
-    private static String readMockDataServicePayload(OMElement payloadNode) {
-        OMElement inlinePayload = payloadNode.getFirstElement();
+    private static String readMockDataServicePayload(OMElement payloadNode, String context) throws IOException {
+        OMElement inlinePayload = null;
+        boolean hasText = false;
+        for (Iterator<?> children = payloadNode.getChildren(); children.hasNext(); ) {
+            Object child = children.next();
+            if (child instanceof OMElement) {
+                if (inlinePayload != null) {
+                    throw new IOException("The mocked payload of " + context + " has more than one root element");
+                }
+                inlinePayload = (OMElement) child;
+            } else if (child instanceof OMText && !((OMText) child).getText().trim().isEmpty()) {
+                hasText = true;
+            }
+        }
         if (inlinePayload != null) {
+            if (hasText) {
+                throw new IOException("The mocked payload of " + context + " has text outside its root element. "
+                        + "Give the payload either as XML or as text (CDATA)");
+            }
             return inlinePayload.toString();
         }
         String payload = payloadNode.getText().trim();

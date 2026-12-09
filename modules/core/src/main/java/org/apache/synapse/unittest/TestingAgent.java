@@ -53,6 +53,7 @@ import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
@@ -87,6 +88,16 @@ class TestingAgent {
     private Map<String, String> deploymentStats = new HashMap<>();
     // artifacts deployed through UnitTestArtifactDeployerRegistry, in deployment order
     private List<ExternalDeployment> externalDeployments = new ArrayList<>();
+    /**
+     * Externally deployed artifacts whose undeploy failed, by type and name. An agent is created per test suite, so
+     * they are kept here for the later suites, which retry the undeploy before they deploy external artifacts and
+     * when they finish. Guarded by {@link #EXTERNAL_DEPLOYMENT_LOCK}, which suites also hold while they deploy and
+     * undeploy external artifacts, so that a retry never undeploys an artifact another suite is deploying. A slow
+     * deployment, e.g. a datasource whose pool cannot connect, therefore delays the others. The datasource
+     * repository registers one datasource at a time anyway.
+     */
+    private static final Map<String, ExternalDeployment> FAILED_EXTERNAL_UNDEPLOYMENTS = new LinkedHashMap<>();
+    private static final Object EXTERNAL_DEPLOYMENT_LOCK = new Object();
     private DataServiceArtifactDeployer dataServiceDeployer = null;
 
     /**
@@ -346,16 +357,22 @@ class TestingAgent {
                     throw new IOException("Undefined artifact type '" + supportiveArtifactType
                             + "' for <supportive-artifacts> given in unit testing agent");
                 }
-                try {
-                    key = externalDeployer.deploy(artifact, artifactNameOrKey);
-                } catch (IOException e) {
-                    throw e;
-                } catch (Exception e) {
-                    // the suite result shows only this message, so it carries the reason
-                    throw new IOException(supportiveArtifactType + " " + artifactNameOrKey + " deployment failed: "
-                            + e.getMessage(), e);
+                synchronized (EXTERNAL_DEPLOYMENT_LOCK) {
+                    // an artifact an earlier suite could not undeploy may have the name of this one
+                    retryFailedExternalUndeployments();
+                    try {
+                        key = externalDeployer.deploy(artifact, artifactNameOrKey);
+                    } catch (Exception e) {
+                        // the suite result shows only this message, so it carries the reason
+                        throw new IOException(supportiveArtifactType + " " + artifactNameOrKey + " deployment failed: "
+                                + e.getMessage() + leftoverHint(supportiveArtifactType), e);
+                    }
+                    ExternalDeployment deployment =
+                            new ExternalDeployment(externalDeployer, supportiveArtifactType, key);
+                    // this suite owns the artifact now, so an earlier record of the same name is stale
+                    FAILED_EXTERNAL_UNDEPLOYMENTS.remove(deployment.id());
+                    externalDeployments.add(deployment);
                 }
-                externalDeployments.add(new ExternalDeployment(externalDeployer, supportiveArtifactType, key));
                 log.info(key + " - " + supportiveArtifactType + " supportive artifact deployed successfully");
                 return true;
         }
@@ -719,20 +736,64 @@ class TestingAgent {
      */
     private void undeployDataServicesAndExternalArtifacts() {
         if (dataServiceDeployer != null) {
-            dataServiceDeployer.undeployAll();
-        }
-        ListIterator<ExternalDeployment> iterator =
-                externalDeployments.listIterator(externalDeployments.size());
-        while (iterator.hasPrevious()) {
-            // the deployer that deployed the artifact undeploys it, even if the registry changed since
-            ExternalDeployment deployment = iterator.previous();
             try {
-                deployment.deployer.undeploy(deployment.name);
-            } catch (Exception e) {
-                log.error("Error while undeploying " + deployment.type + " " + deployment.name, e);
+                dataServiceDeployer.undeployAll();
+            } catch (RuntimeException e) {
+                // the external artifacts, e.g. datasources, are server wide, so they are undeployed in any case
+                log.error("Error while undeploying the data services", e);
             }
         }
-        externalDeployments.clear();
+        synchronized (EXTERNAL_DEPLOYMENT_LOCK) {
+            retryFailedExternalUndeployments();
+            ListIterator<ExternalDeployment> iterator =
+                    externalDeployments.listIterator(externalDeployments.size());
+            while (iterator.hasPrevious()) {
+                undeployExternal(iterator.previous());
+            }
+            externalDeployments.clear();
+        }
+    }
+
+    /**
+     * Undeploy the external artifacts which earlier test suites could not undeploy. Must hold
+     * {@link #EXTERNAL_DEPLOYMENT_LOCK}.
+     */
+    private void retryFailedExternalUndeployments() {
+        for (ExternalDeployment deployment : new ArrayList<>(FAILED_EXTERNAL_UNDEPLOYMENTS.values())) {
+            undeployExternal(deployment);
+        }
+    }
+
+    /**
+     * Undeploy an external artifact with the deployer that deployed it, even if the registry changed since. If it
+     * fails, the artifact is kept as a failed undeployment, which a later test suite retries. Must hold
+     * {@link #EXTERNAL_DEPLOYMENT_LOCK}.
+     */
+    private void undeployExternal(ExternalDeployment deployment) {
+        try {
+            deployment.deployer.undeploy(deployment.name);
+        } catch (Exception e) {
+            FAILED_EXTERNAL_UNDEPLOYMENTS.put(deployment.id(), deployment);
+            log.error("Error while undeploying " + deployment.type + " " + deployment.name
+                    + ". It is undeployed again by the next test suite", e);
+            return;
+        }
+        FAILED_EXTERNAL_UNDEPLOYMENTS.remove(deployment.id(), deployment);
+    }
+
+    /**
+     * Names the artifacts of the given type which earlier test suites could not undeploy, as one of them may be why
+     * the deployment failed. Must hold {@link #EXTERNAL_DEPLOYMENT_LOCK}.
+     */
+    private static String leftoverHint(String type) {
+        StringBuilder names = new StringBuilder();
+        for (ExternalDeployment deployment : FAILED_EXTERNAL_UNDEPLOYMENTS.values()) {
+            if (deployment.type.equals(type)) {
+                names.append(names.length() == 0 ? "" : ", ").append(deployment.name);
+            }
+        }
+        return names.length() == 0 ? "" : ". The " + type + " artifacts " + names + " deployed by earlier test "
+                + "suites could not be undeployed. Restart the server if this " + type + " is one of them";
     }
 
     /**
@@ -748,6 +809,10 @@ class TestingAgent {
             this.deployer = deployer;
             this.type = type;
             this.name = name;
+        }
+
+        private String id() {
+            return type + ":" + name;
         }
     }
 }

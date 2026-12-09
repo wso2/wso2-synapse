@@ -21,6 +21,7 @@ package org.apache.synapse.unittest;
 import org.apache.axiom.om.OMAbstractFactory;
 import org.apache.axiom.om.OMAttribute;
 import org.apache.axiom.om.OMComment;
+import org.apache.axiom.om.OMContainer;
 import org.apache.axiom.om.OMElement;
 import org.apache.axiom.om.OMFactory;
 import org.apache.axiom.om.OMNamespace;
@@ -766,8 +767,10 @@ final class DataServiceMockRewriter {
         OMElement element;
         try {
             element = AXIOMUtil.stringToOM(payload);
-            // the payload is parsed lazily. Build it fully so that malformed XML is reported here
-            element.build();
+            // the payload is parsed lazily. Build the whole document so that malformed XML, and content after the
+            // root element such as a second root, are reported here and not ignored
+            OMContainer document = element.getParent();
+            (document != null ? document : element).build();
         } catch (XMLStreamException | RuntimeException e) {
             throw new IOException("Mocked payload of " + label + " of data service '"
                     + mock.getServiceName() + "' is not valid XML: " + e.getMessage(), e);
@@ -952,7 +955,8 @@ final class DataServiceMockRewriter {
                 OMProcessingInstruction pi = (OMProcessingInstruction) child;
                 OMElement instruction = factory.createOMElement("processing-instruction", xsl);
                 instruction.addAttribute("name", pi.getTarget(), null);
-                instruction.setText(pi.getValue() == null ? "" : pi.getValue().trim());
+                // the data is output as parsed, through xsl:text as the other text of the payload
+                addText(instruction, pi.getValue() == null ? "" : pi.getValue());
                 content.add(instruction);
             } else if (child instanceof OMText && isBlank(((OMText) child).getText())) {
                 // XSLT strips whitespace-only text of a stylesheet, so xsl:text keeps the payload as written
