@@ -26,7 +26,9 @@ import org.apache.synapse.mediators.TestUtils;
 import org.apache.synapse.mediators.util.MediatorIdLogSetter;
 import org.apache.synapse.util.xpath.SynapseXPath;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -133,9 +135,10 @@ public class PropertyGroupMediatorTest extends TestCase {
      * The mediator ID of each property is set for logging before that property is mediated.
      */
     public void testMediatorIdIsSetForEachProperty() throws Exception {
-        PropertyMediator firstProperty = createProperty("first", "firstValue");
+        List<String> observedMediatorIds = new ArrayList<>();
+        PropertyMediator firstProperty = createRecordingProperty("first", "firstValue", observedMediatorIds);
         firstProperty.setMediatorId("firstPropertyId");
-        PropertyMediator lastProperty = createProperty("last", "lastValue");
+        PropertyMediator lastProperty = createRecordingProperty("last", "lastValue", observedMediatorIds);
         lastProperty.setMediatorId("lastPropertyId");
 
         PropertyGroupMediator propertyGroupMediator = createGroup(firstProperty, lastProperty);
@@ -143,11 +146,30 @@ public class PropertyGroupMediatorTest extends TestCase {
         MessageContext synCtx = TestUtils.createLightweightSynapseMessageContext("<empty/>");
         propertyGroupMediator.mediate(synCtx);
 
-        assertEquals("lastPropertyId", MediatorIdLogSetter.getInstance().getMediatorId());
+        assertEquals(Arrays.asList("firstPropertyId", "lastPropertyId"), observedMediatorIds);
+        assertEquals("firstValue", synCtx.getProperty("first"));
+        assertEquals("lastValue", synCtx.getProperty("last"));
     }
 
     private static PropertyMediator createProperty(String name, String value) {
         PropertyMediator propertyMediator = new PropertyMediator();
+        propertyMediator.setName(name);
+        propertyMediator.setValue(value);
+        return propertyMediator;
+    }
+
+    /**
+     * Creates a property mediator that records the mediator ID set for logging when its mediation starts.
+     */
+    private static PropertyMediator createRecordingProperty(String name, String value,
+                                                            final List<String> observedMediatorIds) {
+        PropertyMediator propertyMediator = new PropertyMediator() {
+            @Override
+            public boolean mediate(MessageContext synCtx) {
+                observedMediatorIds.add(MediatorIdLogSetter.getInstance().getMediatorId());
+                return super.mediate(synCtx);
+            }
+        };
         propertyMediator.setName(name);
         propertyMediator.setValue(value);
         return propertyMediator;
