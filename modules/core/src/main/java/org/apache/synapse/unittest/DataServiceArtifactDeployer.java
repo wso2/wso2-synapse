@@ -81,6 +81,14 @@ class DataServiceArtifactDeployer {
     private static final Map<String, Deployment> FAILED_UNDEPLOYMENTS = new ConcurrentHashMap<>();
 
     /**
+     * Test suites run in parallel when the agent serves several clients, and they share the runtime's data service
+     * deployer, which keeps the REST routing tables of the service being deployed in its own fields. Deployments,
+     * undeployments and their retries of all the suites are therefore done one at a time. Data services the server
+     * deploys itself are not coordinated with it.
+     */
+    private static final Object DEPLOYER_LOCK = new Object();
+
+    /**
      * A deployed data service: the path its .dbs was deployed from (the file itself is already deleted) and the
      * registry paths of the mock XSLTs added for it.
      */
@@ -114,11 +122,21 @@ class DataServiceArtifactDeployer {
             throw new IOException("Data service artifact does not have a 'name' attribute");
         }
         Deployer deployer = getDataServiceDeployer();
-        Deployment leftover = FAILED_UNDEPLOYMENTS.get(serviceName);
-        if (leftover != null && !undeploy(deployer, serviceName, leftover)) {
-            throw new IOException("Data service '" + serviceName + "' deployed by an earlier test suite could not be "
-                    + "undeployed, so it cannot be deployed again. Restart the server");
+        synchronized (DEPLOYER_LOCK) {
+            Deployment leftover = FAILED_UNDEPLOYMENTS.get(serviceName);
+            if (leftover != null && !undeploy(deployer, serviceName, leftover)) {
+                throw new IOException("Data service '" + serviceName + "' deployed by an earlier test suite could not "
+                        + "be undeployed, so it cannot be deployed again. Restart the server");
+            }
+            return deploy(deployer, artifact, serviceName, mock);
         }
+    }
+
+    /**
+     * Deploy the data service with the runtime's deployer. Must hold {@link #DEPLOYER_LOCK}.
+     */
+    private String deploy(Deployer deployer, OMElement artifact, String serviceName, MockDataService mock)
+            throws IOException {
         Map<String, String> xslts = new LinkedHashMap<>();
         OMElement dataService =
             mock != null ? DataServiceMockRewriter.rewrite(artifact, mock, xslts) : artifact;
@@ -198,6 +216,12 @@ class DataServiceArtifactDeployer {
      * @return whether the data service is undeployed
      */
     private boolean undeploy(Deployer deployer, String serviceName, Deployment deployment) {
+        synchronized (DEPLOYER_LOCK) {
+            return undeployLocked(deployer, serviceName, deployment);
+        }
+    }
+
+    private boolean undeployLocked(Deployer deployer, String serviceName, Deployment deployment) {
         try {
             // the .dbs was deleted right after deployment. The deployer only matches this path against the
             // location of the deployed service and does not read the file
@@ -266,7 +290,13 @@ class DataServiceArtifactDeployer {
         // first retry the data services which earlier test suites could not undeploy
         for (Map.Entry<String, Deployment> failed : new ArrayList<>(FAILED_UNDEPLOYMENTS.entrySet())) {
             try {
-                undeploy(getDataServiceDeployer(), failed.getKey(), failed.getValue());
+                Deployer deployer = getDataServiceDeployer();
+                synchronized (DEPLOYER_LOCK) {
+                    // another suite may have retried it meanwhile, and deployed a data service of the same name
+                    if (FAILED_UNDEPLOYMENTS.get(failed.getKey()) == failed.getValue()) {
+                        undeployLocked(deployer, failed.getKey(), failed.getValue());
+                    }
+                }
             } catch (AxisFault e) {
                 log.error("Error while undeploying data service " + failed.getKey(), e);
             }
@@ -274,6 +304,14 @@ class DataServiceArtifactDeployer {
         for (String serviceName : new ArrayList<>(deployments.keySet())) {
             undeploy(serviceName);
         }
+    }
+
+    /**
+     * @return whether earlier test suites could not undeploy some data services, which are retried by
+     * {@link #undeployAll()}
+     */
+    static boolean hasFailedUndeployments() {
+        return !FAILED_UNDEPLOYMENTS.isEmpty();
     }
 
     private Deployer getDataServiceDeployer() throws AxisFault {

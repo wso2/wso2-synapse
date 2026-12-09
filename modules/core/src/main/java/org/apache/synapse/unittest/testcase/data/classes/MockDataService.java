@@ -190,7 +190,8 @@ public class MockDataService {
                 return;
             }
             for (Case existing : cases) {
-                if (existing.getParams().equals(mockCase.getParams())) {
+                if (existing.getParams().equals(mockCase.getParams())
+                        && existing.arrayItems.equals(mockCase.arrayItems)) {
                     throw new IllegalArgumentException(capitalizedLabel() + " is mocked more than once for params "
                             + mockCase.getParams());
                 }
@@ -210,6 +211,7 @@ public class MockDataService {
     public static class Case {
 
         private final Map<String, String> params;
+        private final Map<String, List<String>> arrayItems;
         private final String payload;
         private final String error;
 
@@ -219,12 +221,42 @@ public class MockDataService {
          * @param error   mocked error message, or null. Payload and error cannot be given together
          */
         public Case(Map<String, String> params, String payload, String error) {
+            this(params, null, payload, error);
+        }
+
+        /**
+         * @param params     operation param name -> value the call must have. Null for the catch-all case
+         * @param arrayItems param name -> the items an array param must have, for the params of {@code params} whose
+         *                   items are given one by one, so that an item can contain ','. Null if there are none
+         * @param payload    mocked response XML, or null
+         * @param error      mocked error message, or null. Payload and error cannot be given together
+         */
+        public Case(Map<String, String> params, Map<String, List<String>> arrayItems, String payload, String error) {
             if (payload != null && error != null) {
                 throw new IllegalArgumentException("A mocked response cannot have both a payload and an error");
             }
             this.params = params != null ? Collections.unmodifiableMap(new LinkedHashMap<>(params)) : null;
+            Map<String, List<String>> items = new LinkedHashMap<>();
+            if (arrayItems != null) {
+                for (Map.Entry<String, List<String>> entry : arrayItems.entrySet()) {
+                    if (this.params == null || !this.params.containsKey(entry.getKey())) {
+                        throw new IllegalArgumentException("Array items are given for param " + entry.getKey()
+                                + " which is not a param of the mock");
+                    }
+                    items.put(entry.getKey(), Collections.unmodifiableList(new ArrayList<>(entry.getValue())));
+                }
+            }
+            this.arrayItems = Collections.unmodifiableMap(items);
             this.payload = payload;
             this.error = error;
+        }
+
+        /**
+         * @param param param name
+         * @return the items of an array param given one by one, or null if the param is not given that way
+         */
+        public List<String> getArrayItems(String param) {
+            return arrayItems.get(param);
         }
 
         /**

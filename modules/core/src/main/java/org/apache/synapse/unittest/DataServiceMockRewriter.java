@@ -226,6 +226,8 @@ final class DataServiceMockRewriter {
                         + mock.getServiceName() + "'");
             }
             String mockQueryId = uniqueId(MOCK_QUERY_PREFIX + callable.requestName, usedQueryIds);
+            // read before the mock wires the params of the request with with-params of its own
+            boolean declaresWithParams = !children(callQuery, WITH_PARAM).isEmpty();
             MockDataService.Operation mockedOperation = mocked.get(callable);
             OMElement mockQuery;
             if (mockedOperation == null) {
@@ -240,7 +242,7 @@ final class DataServiceMockRewriter {
             }
             query.insertSiblingAfter(mockQuery);
             callQuery.addAttribute(HREF_ATTR.getLocalPart(), mockQueryId, null);
-            keepBatchRequest(callable, query, mockQuery, requestNames);
+            keepBatchRequest(callable, query, mockQuery, declaresWithParams, requestNames);
         }
         addMockConfig();
         removeRealConfigurations();
@@ -356,7 +358,7 @@ final class DataServiceMockRewriter {
         for (OMElement param : inputParams(query)) {
             OMElement mockParam = param.cloneOMElement();
             if (sqlUpdate) {
-                markOmittableParam(mockParam, param.getAttributeValue(NAME_ATTR), query.getAttributeValue(ID_ATTR));
+                markOmittableParam(mockParam, trimmedName(param), query.getAttributeValue(ID_ATTR));
             }
             mockQuery.addChild(mockParam);
         }
@@ -381,7 +383,7 @@ final class DataServiceMockRewriter {
         Map<String, String> renamedQueryParams = new LinkedHashMap<>();
         List<OMElement> queryParams = inputParams(query);
         for (OMElement param : queryParams) {
-            renamedQueryParams.put(param.getAttributeValue(NAME_ATTR),
+            renamedQueryParams.put(trimmedName(param),
                     MOCK_PARAM_PREFIX + renamedQueryParams.size() + MOCK_PARAM_SUFFIX);
         }
 
@@ -401,12 +403,12 @@ final class DataServiceMockRewriter {
             }
         } else {
             for (OMElement withParam : withParams) {
-                String name = withParam.getAttributeValue(NAME_ATTR);
+                String name = trimmedName(withParam);
                 String renamed = name != null ? renamedQueryParams.get(name) : null;
                 if (renamed == null) {
                     continue;
                 }
-                String operationParam = withParam.getAttributeValue(QUERY_PARAM_ATTR);
+                String operationParam = trim(withParam.getAttributeValue(QUERY_PARAM_ATTR));
                 withParam.addAttribute(NAME_ATTR.getLocalPart(), renamed, null);
                 operationParams.put(operationParam != null ? operationParam : name, renamed);
             }
@@ -428,7 +430,7 @@ final class DataServiceMockRewriter {
         Set<String> arrayColumns = new HashSet<>();
         for (OMElement param : queryParams) {
             if (ARRAY_PARAM_TYPE.equalsIgnoreCase(param.getAttributeValue(PARAM_TYPE_ATTR))) {
-                arrayColumns.add(renamedQueryParams.get(param.getAttributeValue(NAME_ATTR)));
+                arrayColumns.add(renamedQueryParams.get(trimmedName(param)));
             }
         }
         OMElement mockQuery = createQuery(mockQueryId, MOCK_COLUMN + ";1");
@@ -437,9 +439,9 @@ final class DataServiceMockRewriter {
         boolean sqlUpdate = isSqlUpdate(query);
         for (OMElement param : queryParams) {
             OMElement mockParam = param.cloneOMElement();
-            String renamed = renamedQueryParams.get(param.getAttributeValue(NAME_ATTR));
+            String renamed = renamedQueryParams.get(trimmedName(param));
             mockParam.addAttribute(NAME_ATTR.getLocalPart(), renamed, null);
-            if (sqlUpdate && markOmittableParam(mockParam, param.getAttributeValue(NAME_ATTR),
+            if (sqlUpdate && markOmittableParam(mockParam, trimmedName(param),
                     query.getAttributeValue(ID_ATTR))) {
                 markedColumns.add(renamed);
             }
@@ -495,6 +497,17 @@ final class DataServiceMockRewriter {
             result.addChild(element);
         }
         return result;
+    }
+
+    /**
+     * The name of a param or with-param, trimmed as the data services engine reads it.
+     */
+    private static String trimmedName(OMElement element) {
+        return trim(element.getAttributeValue(NAME_ATTR));
+    }
+
+    private static String trim(String value) {
+        return value == null ? null : value.trim();
     }
 
     private List<OMElement> inputParams(OMElement query) {
@@ -571,18 +584,22 @@ final class DataServiceMockRewriter {
 
     /**
      * The data services engine creates a batch request (operationName_batch_req) at deploy time for each request
-     * which has input params and whose query has no result. A mock query with a result (an XSLT) is not batch
+     * whose call query has with-params and whose query has no result. A mock query with a result (an XSLT) is not batch
      * compatible, so the engine would not create the batch request of a request which has one in the real data
      * service. Declare it explicitly instead, calling the same mock query. The engine selects batch processing by
      * the shape of the payload, so each entry of the batch is matched against the mocks like a single request.
      * <p>
      * Batch resources are not declared, so a mocked resource cannot be invoked in batch mode.
      */
-    private void keepBatchRequest(Callable callable, OMElement query, OMElement mockQuery, Set<String> requestNames) {
-        // same rule as the engine: input params, and no result unless the query returns generated keys
-        boolean batchCompatible = !inputParams(query).isEmpty()
+    private void keepBatchRequest(Callable callable, OMElement query, OMElement mockQuery, boolean declaresWithParams,
+                                  Set<String> requestNames) {
+        // same rule as the engine: the call query of the request has with-params, and the query has no result
+        // unless it returns generated keys
+        // returnGeneratedKeys counts only for an SQL query, as in the engine
+        boolean batchCompatible = declaresWithParams
                 && (query.getFirstChildWithName(qName(RESULT)) == null
-                || "true".equalsIgnoreCase(query.getAttributeValue(RETURN_GENERATED_KEYS_ATTR)));
+                || query.getFirstChildWithName(qName(SQL)) != null
+                && "true".equalsIgnoreCase(query.getAttributeValue(RETURN_GENERATED_KEYS_ATTR)));
         if (!"true".equalsIgnoreCase(data.getAttributeValue(ENABLE_BATCH_ATTR)) || !batchCompatible
                 || mockQuery.getFirstChildWithName(qName(RESULT)) == null) {
             // no batch request in the real data service, or the engine still creates it for the mock query
@@ -645,6 +662,7 @@ final class DataServiceMockRewriter {
 
         OMElement choose = factory.createOMElement("choose", xsl);
         List<MockDataService.Case> cases = mockedOperation.getCases();
+        rejectEquivalentCases(cases, operationParams, arrayColumns, label);
         for (int i = 0; i < cases.size(); i++) {
             MockDataService.Case mockCase = cases.get(i);
             // m<i> is 'true' when every param of the call matches case i
@@ -660,8 +678,14 @@ final class DataServiceMockRewriter {
                     test.addAttribute("test", "$a" + paramIndex, null);
                     parent = test;
                 } else if (arrayColumns.contains(column)) {
-                    parent = addArrayTests(parent, match, column, mockCase.getParams().get(param), i, paramIndex,
-                            label, param);
+                    List<String> items = mockCase.getArrayItems(param);
+                    if (items == null) {
+                        items = arrayItems(mockCase.getParams().get(param), param, label);
+                    }
+                    parent = addArrayTests(parent, match, column, items, i, paramIndex);
+                } else if (mockCase.getArrayItems(param) != null) {
+                    throw new IOException("Param '" + param + "' in a mock of " + label + " of data service '"
+                            + mock.getServiceName() + "' is not an array param, so it cannot be given as items");
                 } else {
                     OMElement test = xslElement("if", parent);
                     // compare through a variable, so that any value can be used without XPath quoting issues
@@ -786,14 +810,38 @@ final class DataServiceMockRewriter {
     }
 
     /**
+     * Fail if two cases expect the same call. An array param can be written as {a,b} or as items, so the cases are
+     * compared by the items they expect: the later of two such cases would never be used.
+     */
+    private void rejectEquivalentCases(List<MockDataService.Case> cases, Map<String, String> operationParams,
+                                       Set<String> arrayColumns, String label) throws IOException {
+        Set<List<Object>> expectedCalls = new HashSet<>();
+        for (MockDataService.Case mockCase : cases) {
+            List<Object> expectedCall = new ArrayList<>();
+            for (Map.Entry<String, String> operationParam : operationParams.entrySet()) {
+                String param = operationParam.getKey();
+                String value = mockCase.getParams().get(param);
+                List<String> items = mockCase.getArrayItems(param);
+                if (value != null && items == null && arrayColumns.contains(operationParam.getValue())) {
+                    items = arrayItems(value, param, label);
+                }
+                expectedCall.add(items != null ? items : value);
+            }
+            if (!expectedCalls.add(expectedCall)) {
+                throw new IOException(capitalize(label) + " of data service '" + mock.getServiceName()
+                        + "' is mocked more than once for params " + mockCase.getParams());
+            }
+        }
+    }
+
+    /**
      * Tests that the array param of the call has exactly the items of the mock, in order. Every item has its own
      * variable, so an item cannot be confused with another one, whatever characters it has.
      *
      * @return the innermost test, to which the following tests of the case are nested
      */
-    private OMElement addArrayTests(OMElement parent, OMElement match, String column, String expected,
-                                    int caseIndex, int paramIndex, String label, String param) throws IOException {
-        List<String> items = arrayItems(expected, param, label);
+    private OMElement addArrayTests(OMElement parent, OMElement match, String column, List<String> items,
+                                    int caseIndex, int paramIndex) {
         String itemsPath = "$row/*[local-name()='" + column + "']";
         OMElement count = xslElement("if", parent);
         count.addAttribute("test", "count(" + itemsPath + ")=" + items.size(), null);
@@ -813,8 +861,8 @@ final class DataServiceMockRewriter {
 
     /**
      * The items of an array param of a mock, written as the data service prints an array: {a,b}. An item which
-     * contains ',' is read as two items, so it can be matched only by the items of the call, which must be split the
-     * same way.
+     * contains ',' is read as two items. Such an item is given as an item element of the param instead, which
+     * {@link MockDataService.Case#getArrayItems(String)} holds.
      */
     private List<String> arrayItems(String value, String param, String label) throws IOException {
         if (!value.startsWith("{") || !value.endsWith("}")) {

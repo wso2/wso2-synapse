@@ -88,6 +88,7 @@ import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_OPERATION_
 import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_RESOURCE_METHOD;
 import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_RESOURCE_PATH;
 import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_PARAM;
+import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_PARAM_ITEM;
 import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_PARAMS;
 import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_PAYLOAD;
 import static org.apache.synapse.unittest.Constants.MOCK_DATA_SERVICE_REQUEST;
@@ -689,6 +690,9 @@ class SynapseTestcaseDataReader {
         Iterator<?> iterator = mockServicesNode.getChildElements();
         while (iterator.hasNext()) {
             OMElement mockDataServiceNode = (OMElement) iterator.next();
+            // the type decides which reader takes the mock, so a repeated one is an error. The descriptor is read
+            // before any mock is started, so this also covers the mocks of other types
+            singleChild(mockDataServiceNode, MOCK_SERVICE_TYPE, "a mock service");
             if (!isDataServiceMock(mockDataServiceNode)) {
                 continue;
             }
@@ -751,6 +755,7 @@ class SynapseTestcaseDataReader {
 
         // request: absent for the catch-all mock
         Map<String, String> params = null;
+        Map<String, List<String>> arrayItems = new LinkedHashMap<>();
         OMElement requestNode = singleChild(operationNode, MOCK_DATA_SERVICE_REQUEST, "a mock of " + context);
         if (requestNode != null) {
             params = new LinkedHashMap<>();
@@ -769,8 +774,14 @@ class SynapseTestcaseDataReader {
                         throw new IOException("Param " + paramName + " is given more than once in a mock of "
                                 + context);
                     }
-                    // the value is kept as written, as a case matches the params by their exact values
-                    params.put(paramName, paramNode.getText());
+                    List<String> items = readMockArrayItems(paramNode, paramName, context);
+                    if (items != null) {
+                        arrayItems.put(paramName, items);
+                        params.put(paramName, items.toString());
+                    } else {
+                        // the value is kept as written, as a case matches the params by their exact values
+                        params.put(paramName, paramNode.getText());
+                    }
                 }
             }
         }
@@ -798,10 +809,49 @@ class SynapseTestcaseDataReader {
         }
 
         try {
-            mockedOperation.addCase(new MockDataService.Case(params, payload, error));
+            mockedOperation.addCase(new MockDataService.Case(params, arrayItems, payload, error));
         } catch (IllegalArgumentException e) {
             throw new IOException(e.getMessage() + " in data service " + serviceName, e);
         }
+    }
+
+    /**
+     * Read the items of an array param given one by one, {@code <param name="names"><item>Doe, John</item>
+     * <item>Smith</item></param>}, so that an item can contain ','. The items are kept as written.
+     *
+     * @return the items, or null if the param is given as a value, e.g. {a,b}
+     * @throws IOException if the param has elements other than items, or text besides them
+     */
+    private static List<String> readMockArrayItems(OMElement paramNode, String paramName, String context)
+            throws IOException {
+        List<String> items = null;
+        boolean hasText = false;
+        for (Iterator<?> children = paramNode.getChildren(); children.hasNext(); ) {
+            Object child = children.next();
+            if (child instanceof OMElement) {
+                OMElement element = (OMElement) child;
+                if (!MOCK_DATA_SERVICE_PARAM_ITEM.equals(element.getLocalName())) {
+                    throw new IOException("Param " + paramName + " in a mock of " + context + " has an element <"
+                            + element.getLocalName() + ">. The items of an array param are given as <"
+                            + MOCK_DATA_SERVICE_PARAM_ITEM + "> elements");
+                }
+                if (element.getFirstElement() != null) {
+                    throw new IOException("An item of param " + paramName + " in a mock of " + context
+                            + " has an element. An item is given as text");
+                }
+                if (items == null) {
+                    items = new ArrayList<>();
+                }
+                items.add(element.getText());
+            } else if (child instanceof OMText && !((OMText) child).getText().trim().isEmpty()) {
+                hasText = true;
+            }
+        }
+        if (items != null && hasText) {
+            throw new IOException("Param " + paramName + " in a mock of " + context + " has both a value and <"
+                    + MOCK_DATA_SERVICE_PARAM_ITEM + "> elements");
+        }
+        return items;
     }
 
     private static String childText(OMElement parent, String localName, String context) throws IOException {

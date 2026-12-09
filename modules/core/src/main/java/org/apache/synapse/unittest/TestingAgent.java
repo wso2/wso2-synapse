@@ -735,9 +735,10 @@ class TestingAgent {
      * order of deployment, since data services depend on datasources.
      */
     private void undeployDataServicesAndExternalArtifacts() {
-        if (dataServiceDeployer != null) {
+        // a suite without data services still retries the ones earlier suites could not undeploy
+        if (dataServiceDeployer != null || DataServiceArtifactDeployer.hasFailedUndeployments()) {
             try {
-                dataServiceDeployer.undeployAll();
+                getDataServiceDeployer().undeployAll();
             } catch (RuntimeException e) {
                 // the external artifacts, e.g. datasources, are server wide, so they are undeployed in any case
                 log.error("Error while undeploying the data services", e);

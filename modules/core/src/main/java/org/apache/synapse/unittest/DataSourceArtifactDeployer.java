@@ -31,13 +31,10 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import javax.naming.CommunicationException;
 import javax.naming.Context;
 import javax.naming.InitialContext;
 import javax.naming.NameNotFoundException;
 import javax.naming.NamingException;
-import javax.naming.NoInitialContextException;
-import javax.naming.ServiceUnavailableException;
 import javax.xml.namespace.QName;
 
 /**
@@ -81,6 +78,9 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
      */
     private static final Object REPOSITORY_LOCK = new Object();
 
+    /** Status mode of a datasource which the repository could not create or bind (DataSourceStatusModes.ERROR). */
+    private static final String STATUS_ERROR = "ERROR";
+
     /**
      * The meta info of each datasource deployed by a test, by name. The repository replaces a datasource when the
      * server deploys one of the same name, so a datasource is undeployed only while it is still the test's one.
@@ -122,6 +122,23 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
                     unbindQuietly(metaInfo, freeJndiName);
                     throw e;
                 }
+                // the repository keeps a datasource it could not create or bind with an error status, and does not
+                // report it. Such a datasource is removed, so that the suite fails here with the reason
+                Object status = invoke(invoke(repository, "getDataSource", new Class[]{String.class}, name),
+                        "getDSStatus");
+                if (STATUS_ERROR.equals(invoke(status, "getMode"))) {
+                    Object details = invoke(status, "getDetails");
+                    String reason = "Datasource '" + name + "' could not be created: "
+                            + (details != null ? details : "the datasource repository gave no reason");
+                    try {
+                        invoke(repository, "deleteDataSource", new Class[]{String.class}, name);
+                    } catch (Exception e) {
+                        log.error("Error while removing datasource " + name + " which failed to deploy", e);
+                        throw new IllegalStateException(reason + ". It could not be removed either, so it stays "
+                                + "deployed. Restart the server", e);
+                    }
+                    throw new IllegalStateException(reason);
+                }
                 DEPLOYED.put(name, metaInfo);
             }
         }
@@ -161,8 +178,7 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
      * Fail if the JNDI name of the datasource is already bound, e.g. by a datasource of the server, or if the lookup
      * cannot tell whether it is. The name is looked up in the same context the repository binds it in.
      *
-     * @return the JNDI name if it is verified to be free, or null if the datasource has no JNDI name or the naming
-     * provider is not available
+     * @return the JNDI name, verified to be free, or null if the datasource has no JNDI name
      */
     private String checkJndiNameIsFree(Object metaInfo, String dataSourceName) throws Exception {
         Object jndiConfig = invoke(metaInfo, "getJndiConfig");
@@ -181,14 +197,9 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
         } catch (NameNotFoundException e) {
             // the name is free
             return jndiName;
-        } catch (NoInitialContextException | CommunicationException | ServiceUnavailableException e) {
-            // the repository cannot bind the name either while the provider is not available, so it registers the
-            // datasource with an error status and without the binding, as it does for a CApp datasource
-            log.warn("The naming provider of datasource " + dataSourceName + " is not available, so its JNDI name "
-                    + jndiName + " is not bound: " + e);
-            return null;
         } catch (NamingException e) {
-            // e.g. the name is bound to an object which cannot be created: only a name which is not found is free
+            // e.g. the name is bound to an object which cannot be created, or the naming provider is not available
+            // and may be again when the repository binds the name: only a name which is not found is free
             throw new IllegalStateException("Could not verify that the JNDI name '" + jndiName + "' of datasource '"
                     + dataSourceName + "' is not bound in the server: " + e, e);
         } finally {

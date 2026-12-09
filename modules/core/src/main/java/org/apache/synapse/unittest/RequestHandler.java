@@ -193,6 +193,7 @@ public class RequestHandler implements Runnable {
         // mocks are validated against the supportive artifacts, so they are checked even when there are none
         boolean hasMocks = !synapseTestCase.getMockDataServices().isEmpty();
         boolean hasSupportiveArtifacts = synapseTestCase.getArtifacts().getSupportiveArtifactCount() > 0;
+        boolean testArtifactDeploymentStarted = false;
 
         // the artifacts are undeployed even if the suite fails unexpectedly, as datasources and their JNDI names
         // are shared by the whole server
@@ -207,6 +208,7 @@ public class RequestHandler implements Runnable {
             if (supportiveArtifactDeployment.getKey() || (!hasSupportiveArtifacts && !hasMocks)) {
                 log.info("Main test artifact deployment started");
                 testSuiteSummary.setDeploymentStatus(Constants.PASSED_KEY);
+                testArtifactDeploymentStarted = true;
                 testArtifactDeployment = agent.processTestArtifact(synapseTestCase, testSuiteSummary);
 
             } else if (!supportiveArtifactDeployment.getKey() &&
@@ -231,7 +233,8 @@ public class RequestHandler implements Runnable {
 
             } else if (testArtifactDeployment.getValue() != null) {
                 testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
-            } else {
+            } else if (testArtifactDeploymentStarted) {
+                // when the supportive artifacts fail, the test artifact is not deployed and keeps their description
                 testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
                 testSuiteSummary.setDescription("test artifact deployment failed");
             }
