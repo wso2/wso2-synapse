@@ -85,6 +85,7 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
      * The meta info of each datasource deployed by a test, by name. The repository replaces a datasource when the
      * server deploys one of the same name, so a datasource is undeployed only while it is still the test's one.
      */
+    private static final String TOMCAT_POOL_DATASOURCE = "org.apache.tomcat.jdbc.pool.DataSource";
     private static final Map<String, Object> DEPLOYED = new ConcurrentHashMap<>();
 
     @Override
@@ -105,6 +106,8 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
         }
 
         Object repository = getRepository();
+        Object failedDataSourceObject;
+        String failure;
         // the repository registers datasources while holding its own monitor, so holding it too keeps the server
         // from deploying a datasource of the same name or JNDI name between the checks and the add
         synchronized (REPOSITORY_LOCK) {
@@ -124,8 +127,8 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
                 }
                 // the repository keeps a datasource it could not create or bind with an error status, and does not
                 // report it. Such a datasource is removed, so that the suite fails here with the reason
-                Object status = invoke(invoke(repository, "getDataSource", new Class[]{String.class}, name),
-                        "getDSStatus");
+                Object added = invoke(repository, "getDataSource", new Class[]{String.class}, name);
+                Object status = invoke(added, "getDSStatus");
                 if (STATUS_ERROR.equals(invoke(status, "getMode"))) {
                     Object details = invoke(status, "getDetails");
                     String reason = "Datasource '" + name + "' could not be created: "
@@ -137,10 +140,19 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
                         throw new IllegalStateException(reason + ". It could not be removed either, so it stays "
                                 + "deployed. Restart the server", e);
                     }
-                    throw new IllegalStateException(reason);
+                    failedDataSourceObject = invoke(added, "getDSObject");
+                    failure = reason;
+                } else {
+                    DEPLOYED.put(name, metaInfo);
+                    failedDataSourceObject = null;
+                    failure = null;
                 }
-                DEPLOYED.put(name, metaInfo);
             }
+        }
+        if (failure != null) {
+            // the repository may have created the pool before the JNDI bind failed. It is closed outside the locks
+            closePool(failedDataSourceObject, name);
+            throw new IllegalStateException(failure);
         }
         log.info("Datasource " + name + " deployed for unit testing");
         return name;
@@ -154,6 +166,7 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
         }
         Object repository = getRepository();
         boolean replaced;
+        Object dataSourceObject = null;
         synchronized (REPOSITORY_LOCK) {
             // the repository registers datasources while holding its own monitor, so the server cannot replace the
             // datasource between the check and the delete
@@ -161,17 +174,42 @@ class DataSourceArtifactDeployer implements UnitTestArtifactDeployer {
                 Object current = invoke(repository, "getDataSource", new Class[]{String.class}, deployedName);
                 replaced = current != null && invoke(current, "getDSMInfo") != deployed;
                 if (current != null && !replaced) {
+                    dataSourceObject = invoke(current, "getDSObject");
                     invoke(repository, "deleteDataSource", new Class[]{String.class}, deployedName);
                 }
             }
         }
         DEPLOYED.remove(deployedName, deployed);
+        // the repository does not close the pool of a datasource it deletes, so the connections a data service of the
+        // suite opened would stay open. The datasource was the test's own, so its pool is closed
+        closePool(dataSourceObject, deployedName);
         if (replaced) {
             log.warn("Datasource " + deployedName + " of the test was replaced by a datasource of the server, which "
                     + "is not undeployed");
         } else {
             log.info("Datasource " + deployedName + " undeployed");
         }
+    }
+
+    /**
+     * Close the connection pool of a datasource the test owned and the repository no longer holds. Only the Tomcat
+     * JDBC pool of the RDBMS type is closed, with close(true), which closes the busy connections too: the object of
+     * another datasource type may be shared. Failures are logged, as the datasource is already undeployed.
+     */
+    private static void closePool(Object dataSourceObject, String name) {
+        if (dataSourceObject == null || !TOMCAT_POOL_DATASOURCE.equals(dataSourceObject.getClass().getName())) {
+            return;
+        }
+        try {
+            dataSourceObject.getClass().getMethod("close", boolean.class).invoke(dataSourceObject, true);
+            log.debug("Connection pool of datasource " + name + " closed");
+        } catch (Exception e) {
+            log.warn("Error while closing the connection pool of datasource " + name, unwrapQuietly(e));
+        }
+    }
+
+    private static Throwable unwrapQuietly(Exception e) {
+        return e instanceof InvocationTargetException && e.getCause() != null ? e.getCause() : e;
     }
 
     /**
