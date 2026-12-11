@@ -476,17 +476,84 @@ public class CallbackWriterTest {
     @Test
     public void aTicketCancelledAfterItWasTakenIsWritten() throws Exception {
         RecordingTable.Gate gate = table.blockAt("begin");
-        try {
-            writer.insert(record("k1"), 100);
-            fail("the wait of k1 passes");
-        } catch (SuspendRegistryException e) {
-            assertEquals(String.format(SuspendConstants.MSG_WRITE_WAIT_PASSED, 100), e.getMessage());
-        }
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        Thread caller = new Thread(() -> {
+            try {
+                writer.insert(record("k1"), WAIT);
+            } catch (SuspendRegistryException e) {
+                error.set(e);
+            }
+        });
+        caller.start();
+        // The caller gives up only after the writer has taken the ticket and waits in begin.
         assertTrue(gate.awaitArrival());
+        caller.interrupt();
+        caller.join(5000);
+        assertFalse(caller.isAlive());
+        assertEquals(String.format(SuspendConstants.MSG_WRITE_WAIT_PASSED, WAIT), error.get().getMessage());
         gate.release();
 
         assertEquals(0, count(writer.delete(MISSING_ID)));
         assertEquals(Collections.singletonList("k1"), table.keys());
+    }
+
+    @Test
+    public void aTicketAddedAfterStopEmptiedTheQueueFailsAtOnce() throws Exception {
+        AtomicBoolean stoppedInHook = new AtomicBoolean();
+        writer.stepHook = step -> {
+            if (CallbackWriter.BEFORE_QUEUE.equals(step) && stoppedInHook.compareAndSet(false, true)) {
+                writer.stop();
+            }
+        };
+        long start = System.nanoTime();
+        try {
+            writer.insert(record("k1"), WAIT);
+            fail("an insert that stop overtook fails");
+        } catch (SuspendRegistryException e) {
+            assertEquals(SuspendConstants.MSG_WRITER_STOPPED, e.getMessage());
+        }
+        assertTrue(stoppedInHook.get());
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 1000);
+        assertEquals(0, writer.queue.size());
+
+        CallbackWriter second = new CallbackWriter(table);
+        second.start();
+        AtomicBoolean secondStopped = new AtomicBoolean();
+        second.stepHook = step -> {
+            if (CallbackWriter.BEFORE_QUEUE.equals(step) && secondStopped.compareAndSet(false, true)) {
+                second.stop();
+            }
+        };
+        CompletableFuture<Integer> delete = second.delete(MISSING_ID);
+        assertTrue(secondStopped.get());
+        assertTrue(delete.isCompletedExceptionally());
+        assertEquals(SuspendConstants.MSG_WRITER_STOPPED, failure(delete).getMessage());
+        assertEquals(0, second.queue.size());
+        assertTrue(table.calls().isEmpty());
+    }
+
+    @Test
+    public void aTicketAddedBeforeStopEmptiedTheQueueFailsOnceThroughStop() throws Exception {
+        RecordingTable.Gate gate = holdWriter();
+        AtomicBoolean stoppedInHook = new AtomicBoolean();
+        writer.stepHook = step -> {
+            if (CallbackWriter.AFTER_QUEUE.equals(step) && stoppedInHook.compareAndSet(false, true)) {
+                writer.stop();
+            }
+        };
+        long start = System.nanoTime();
+        try {
+            writer.insert(record("k1"), WAIT);
+            fail("an insert that stop drained fails");
+        } catch (SuspendRegistryException e) {
+            assertEquals(SuspendConstants.MSG_WRITER_STOPPED, e.getMessage());
+        }
+        assertTrue(stoppedInHook.get());
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 1000);
+        assertEquals(0, writer.queue.size());
+        assertEquals("interrupted at begin", failure(held).getMessage());
+        gate.release();
+        assertTrue(table.keys().isEmpty());
     }
 
     @Test

@@ -21,7 +21,8 @@ package org.apache.synapse.message.store.impl.suspend;
 import org.apache.axiom.om.OMElement;
 import org.apache.axiom.om.OMException;
 import org.apache.axiom.om.util.AXIOMUtil;
-import org.apache.axiom.soap.SOAPBody;
+import org.apache.axiom.soap.SOAP11Constants;
+import org.apache.axis2.AxisFault;
 import org.apache.axis2.Constants;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
@@ -33,8 +34,11 @@ import org.apache.synapse.commons.json.JsonUtil;
 import org.apache.synapse.continuation.ContinuationStackManager;
 import org.apache.synapse.core.axis2.Axis2MessageContext;
 import org.apache.synapse.core.axis2.Axis2Sender;
+import org.apache.synapse.core.axis2.SOAPUtils;
 import org.apache.synapse.transport.passthru.PassThroughConstants;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
 import javax.xml.stream.XMLStreamException;
 
@@ -63,10 +67,10 @@ final class OutcomeRunner {
         } else {
             sequenceName = store.onNotFoundSequence;
         }
-        Mediator seq = ctx.getSequence(sequenceName);
+        Mediator seq = lookup(ctx, store, sequenceName, key);
         if (seq == null && fallbackName != null) {
             sequenceName = fallbackName;
-            seq = ctx.getSequence(sequenceName);
+            seq = lookup(ctx, store, sequenceName, key);
         }
         if (seq == null) {
             if (mode == Mode.ORPHAN) {
@@ -104,13 +108,32 @@ final class OutcomeRunner {
         }
     }
 
+    /**
+     * A sequence whose lookup throws, for example a registry sequence that cannot be built, is treated as a
+     * sequence that is not deployed, so the path for a missing sequence answers the client.
+     */
+    private static Mediator lookup(MessageContext ctx, SuspendMessageStore store, String sequenceName, String key) {
+        try {
+            return ctx.getSequence(sequenceName);
+        } catch (Exception e) {
+            log.error(String.format(SuspendConstants.LOG_SEQUENCE_LOOKUP_FAILED, store.getName(), sequenceName,
+                    key), e);
+            return null;
+        }
+    }
+
+    /**
+     * Puts the callback payload into the message in UTF 8. The message type and the content type become
+     * those of the payload, and the SOAP version of the envelope follows text/xml and application/soap+xml.
+     */
     static void installPayload(MessageContext ctx, Trigger trigger, String key) {
         org.apache.axis2.context.MessageContext axis2Context = ((Axis2MessageContext) ctx).getAxis2MessageContext();
         String messageType;
         if (trigger.json()) {
             OMElement installed;
             try {
-                installed = JsonUtil.getNewJsonPayload(axis2Context, trigger.payload(), true, true);
+                installed = JsonUtil.getNewJsonPayload(axis2Context,
+                        new ByteArrayInputStream(trigger.payload().getBytes(StandardCharsets.UTF_8)), true, true);
             } catch (Exception e) {
                 throw new SynapseException(String.format(SuspendConstants.MSG_PAYLOAD_INSTALL_FAILED, key,
                         e.getMessage()), e);
@@ -122,14 +145,14 @@ final class OutcomeRunner {
             messageType = SuspendConstants.JSON_SELECTOR;
         } else {
             JsonUtil.removeJsonPayload(axis2Context);
-            SOAPBody body = ctx.getEnvelope().getBody();
-            Iterator<?> children = body.getChildren();
+            Iterator<?> children = ctx.getEnvelope().getBody().getChildren();
             while (children.hasNext()) {
                 children.next();
                 children.remove();
             }
+            matchSoapVersion(axis2Context, trigger.contentType(), key);
             try {
-                body.addChild(AXIOMUtil.stringToOM(trigger.payload()));
+                ctx.getEnvelope().getBody().addChild(AXIOMUtil.stringToOM(trigger.payload()));
             } catch (XMLStreamException | OMException e) {
                 throw new SynapseException(String.format(SuspendConstants.MSG_PAYLOAD_INSTALL_FAILED, key,
                         e.getMessage()), e);
@@ -143,7 +166,30 @@ final class OutcomeRunner {
         }
         axis2Context.setProperty(Constants.Configuration.MESSAGE_TYPE, messageType);
         axis2Context.setProperty(Constants.Configuration.CONTENT_TYPE, trigger.contentType());
+        axis2Context.setProperty(Constants.Configuration.CHARACTER_SET_ENCODING, StandardCharsets.UTF_8.name());
         axis2Context.removeProperty(PassThroughConstants.NO_ENTITY_BODY);
+    }
+
+    /**
+     * text/xml needs a SOAP 1.1 envelope and application/soap+xml a SOAP 1.2 envelope. When the envelope of
+     * the message is of the other version, it is converted as the engine converts a message, so the header
+     * blocks move to the new envelope. The body is empty here, the payload goes in after.
+     */
+    private static void matchSoapVersion(org.apache.axis2.context.MessageContext axis2Context, String type,
+                                         String key) {
+        boolean soap11 = SOAP11Constants.SOAP_ENVELOPE_NAMESPACE_URI.equals(
+                axis2Context.getEnvelope().getNamespace().getNamespaceURI());
+        try {
+            if ("text/xml".equals(type) && !soap11) {
+                SOAPUtils.convertSOAP12toSOAP11(axis2Context);
+            } else if ("application/soap+xml".equals(type) && soap11) {
+                SOAPUtils.convertSOAP11toSOAP12(axis2Context);
+            }
+        } catch (AxisFault | RuntimeException e) {
+            // The converter can also fail at runtime, for example on a header block it can not copy.
+            throw new SynapseException(String.format(SuspendConstants.MSG_PAYLOAD_INSTALL_FAILED, key,
+                    e.getMessage()), e);
+        }
     }
 
     static void normalise(MessageContext ctx) {

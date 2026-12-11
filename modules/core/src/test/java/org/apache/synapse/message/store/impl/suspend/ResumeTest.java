@@ -578,6 +578,7 @@ public class ResumeTest {
     public void emptyBodyAfterAcceptedCallAnswersFaultStatus() throws Exception {
         SuspendMessageStore store = localStore();
         MessageContext callback = Contexts.xml("<result>ok</result>");
+        callback.getEnvelope().getBody().getFirstElement().detach();
         callback.setProperty(Contexts.CORRELATION_PROPERTY, KEY);
         axis2(callback).setProperty(Constants.Configuration.CONTENT_TYPE, "application/json");
 

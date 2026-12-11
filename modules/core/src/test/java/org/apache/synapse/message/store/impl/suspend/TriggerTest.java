@@ -22,10 +22,13 @@ import org.apache.axiom.om.OMElement;
 import org.apache.axis2.Constants;
 import org.apache.synapse.MessageContext;
 import org.apache.synapse.SynapseException;
+import org.apache.synapse.commons.json.JsonUtil;
+import org.apache.synapse.config.Entry;
 import org.apache.synapse.core.axis2.Axis2MessageContext;
 import org.apache.synapse.mediators.TestUtils;
 import org.junit.Test;
 
+import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
@@ -102,8 +105,20 @@ public class TriggerTest {
     }
 
     @Test
+    public void jsonWithoutItsStreamIsWrittenFromTheXmlForm() throws Exception {
+        MessageContext context = Contexts.xml("<result>ok</result>");
+        contentType(context, "application/json");
+
+        Trigger trigger = Trigger.from(context, KEY, LIMIT);
+
+        assertTrue(trigger.json());
+        assertEquals("{\"result\":\"ok\"}", trigger.payload());
+    }
+
+    @Test
     public void emptyJsonRefused() throws Exception {
         MessageContext context = Contexts.xml("<result>ok</result>");
+        context.getEnvelope().getBody().getFirstElement().detach();
         contentType(context, "application/json");
 
         assertRefused(context, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_BODY_EMPTY, KEY));
@@ -130,7 +145,9 @@ public class TriggerTest {
         assertTrue(body.length() < limit);
         int bytes = body.getBytes(StandardCharsets.UTF_8).length;
         assertTrue(bytes > limit);
-        MessageContext context = Contexts.json(body);
+        MessageContext context = Contexts.xml("<a/>");
+        JsonUtil.getNewJsonPayload(((Axis2MessageContext) context).getAxis2MessageContext(),
+                new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8)), true, true);
         contentType(context, "application/json");
 
         assertRefused(context, limit, String.format(SuspendConstants.MSG_TRIGGER_TOO_LARGE, KEY, (long) bytes, limit));
@@ -150,6 +167,290 @@ public class TriggerTest {
         assertEquals(body, trigger.payload());
 
         assertRefused(context, size - 1, String.format(SuspendConstants.MSG_TRIGGER_TOO_LARGE, KEY, size, size - 1));
+    }
+
+    @Test
+    public void latin1CallbackRewrittenByPayloadFactoryIsReadAsUtf8() throws Exception {
+        PayloadMatrix.assumeUtf8Default();
+        MessageContext context = Contexts.xml("<a/>");
+        PayloadMatrix.arrive(axis2(context), "application/json; charset=ISO-8859-1",
+                "{\"name\":\"José\"}".getBytes(StandardCharsets.ISO_8859_1), new HashMap<String, String>());
+        PayloadMatrix.mediator("<payloadFactory media-type=\"json\"><format>{\"who\":\"José\"}</format>"
+                + "<args/></payloadFactory>").mediate(context);
+        // The transport value of the arrival stays on the message, the stream is now UTF 8.
+        assertEquals("ISO-8859-1", axis2(context).getProperty(Constants.Configuration.CHARACTER_SET_ENCODING));
+
+        Trigger json = Trigger.from(context, KEY, LIMIT);
+
+        assertTrue(json.json());
+        assertEquals("{\"who\":\"José\"}", json.payload());
+
+        PayloadMatrix.mediator("<property name=\"messageType\" value=\"application/xml\" scope=\"axis2\"/>")
+                .mediate(context);
+        Trigger xml = Trigger.from(context, KEY, LIMIT);
+
+        assertFalse(xml.json());
+        assertTrue(xml.payload(), xml.payload().contains("<who>José</who>"));
+        MessageContext parked = Contexts.xml("<parked/>");
+        OutcomeRunner.installPayload(parked, xml, KEY);
+        assertTrue(parked.getEnvelope().getBody().getFirstElement().toString().contains("<who>José</who>"));
+    }
+
+    @Test
+    public void utf8StreamUnderAnotherNamedCharsetIsRefused() throws Exception {
+        MessageContext context = jsonStream("{\"name\":\"José\"}".getBytes(StandardCharsets.UTF_8));
+        contentType(context, "application/json; charset=ISO-8859-1");
+
+        assertRefused(context, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CHARSET_AMBIGUOUS, KEY,
+                "ISO-8859-1"));
+    }
+
+    @Test
+    public void asciiStreamUnderAnAsciiCompatibleCharsetPasses() throws Exception {
+        MessageContext context = jsonStream("{\"result\":\"ok\"}".getBytes(StandardCharsets.UTF_8));
+        contentType(context, "application/json; charset=ISO-8859-1");
+
+        assertEquals("{\"result\":\"ok\"}", Trigger.from(context, KEY, LIMIT).payload());
+    }
+
+    @Test
+    public void latin1StreamUnderLatin1Passes() throws Exception {
+        MessageContext context = jsonStream("{\"name\":\"José\"}".getBytes(StandardCharsets.ISO_8859_1));
+        contentType(context, "application/json; charset=ISO-8859-1");
+
+        assertEquals("{\"name\":\"José\"}", Trigger.from(context, KEY, LIMIT).payload());
+    }
+
+    @Test
+    public void utf16StreamUnderUtf16Passes() throws Exception {
+        MessageContext context = jsonStream("{\"name\":\"José\"}".getBytes(StandardCharsets.UTF_16));
+        contentType(context, "application/json; charset=UTF-16");
+
+        assertEquals("{\"name\":\"José\"}", Trigger.from(context, KEY, LIMIT).payload());
+    }
+
+    @Test
+    public void asciiStreamThatIsNotJsonInUtf16IsRefused() throws Exception {
+        // Read as UTF 16 an even number of ASCII bytes gives text with no error, but it is not JSON.
+        byte[] even = "{\"saved\":\"plain!\"}".getBytes(StandardCharsets.UTF_8);
+        assertEquals(0, even.length % 2);
+        MessageContext context = jsonStream(even);
+        contentType(context, "application/json; charset=UTF-16");
+
+        assertRefused(context, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CHARSET_INVALID, KEY, "UTF-16"));
+
+        context = jsonStream("{\"saved\":\"plain\"}".getBytes(StandardCharsets.UTF_8));
+        contentType(context, "application/json; charset=UTF-16");
+
+        assertRefused(context, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CHARSET_INVALID, KEY, "UTF-16"));
+    }
+
+    @Test
+    public void usAsciiCountsAsUtf8() throws Exception {
+        MessageContext context = jsonStream("{\"name\":\"José\"}".getBytes(StandardCharsets.UTF_8));
+        contentType(context, "application/json; charset=US-ASCII");
+
+        assertEquals("{\"name\":\"José\"}", Trigger.from(context, KEY, LIMIT).payload());
+
+        MessageContext withoutStream = Contexts.xml("<result>José</result>");
+        contentType(withoutStream, "application/json; charset=us-ascii");
+
+        assertEquals("{\"result\":\"José\"}", Trigger.from(withoutStream, KEY, LIMIT).payload());
+    }
+
+    @Test
+    public void xmlFormUnderAnotherCharsetIsReadByItsText() throws Exception {
+        MessageContext lost = Contexts.xml("<result>Jos\uFFFD</result>");
+        contentType(lost, "application/json; charset=ISO-8859-1");
+        assertRefused(lost, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CHARSET_LOST, KEY, "ISO-8859-1"));
+
+        MessageContext notTold = Contexts.xml("<result>José</result>");
+        contentType(notTold, "application/json; charset=ISO-8859-1");
+        assertRefused(notTold, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CHARSET_AMBIGUOUS, KEY,
+                "ISO-8859-1"));
+
+        MessageContext ascii = Contexts.xml("<result>ok</result>");
+        contentType(ascii, "application/json; charset=ISO-8859-1");
+        assertEquals("{\"result\":\"ok\"}", Trigger.from(ascii, KEY, LIMIT).payload());
+    }
+
+    @Test
+    public void binaryWrapperRefusedWithItsContentType() throws Exception {
+        MessageContext context = Contexts.xml("<a/>");
+        Map<String, String> none = new HashMap<>();
+        PayloadMatrix.arrive(axis2(context), null, new byte[]{1, 2, 3}, none);
+        assertEquals("application/xml", axis2(context).getProperty(Constants.Configuration.MESSAGE_TYPE));
+
+        assertRefused(context, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CONTENT_TYPE, KEY,
+                "application/octet-stream"));
+
+        axis2(context).removeProperty(Constants.Configuration.CONTENT_TYPE);
+        assertRefused(context, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CONTENT_TYPE, KEY, "none"));
+    }
+
+    @Test
+    public void binaryWrapperRefusedInTheJsonFamily() throws Exception {
+        MessageContext context = Contexts.xml("<a/>");
+        PayloadMatrix.arrive(axis2(context), null, "{\"a\":1}".getBytes(StandardCharsets.UTF_8),
+                new HashMap<String, String>());
+        // The messageType property sets the content type too, the body stays the bytes of the arrival.
+        PayloadMatrix.mediator("<property name=\"messageType\" value=\"application/json\" scope=\"axis2\"/>")
+                .mediate(context);
+        assertEquals("application/json", axis2(context).getProperty(Constants.Configuration.CONTENT_TYPE));
+        assertFalse(JsonUtil.hasAJsonPayload(axis2(context)));
+
+        assertRefused(context, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CONTENT_TYPE, KEY,
+                "application/octet-stream"));
+    }
+
+    @Test
+    public void latin1TextLostByAJsonEnrichBeforeTheStoreIsRefused() throws Exception {
+        PayloadMatrix.assumeUtf8Default();
+        MessageContext context = enrichedThenJsonType("ISO-8859-1");
+
+        assertRefused(context, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CHARSET_LOST, KEY, "ISO-8859-1"));
+
+        Trigger utf8 = Trigger.from(enrichedThenJsonType("UTF-8"), KEY, LIMIT);
+        assertTrue(utf8.json());
+        assertEquals("{\"name\":{\"enriched\":\"ok\"},\"note\":\"José\"}", utf8.payload());
+    }
+
+    @Test
+    public void latin1TextLostByAnXsltBeforeTheStoreIsRefused() throws Exception {
+        assertRefused(transformedThenXmlType("ISO-8859-1"), LIMIT,
+                String.format(SuspendConstants.MSG_TRIGGER_CHARSET_LOST, KEY, "ISO-8859-1"));
+
+        Trigger utf8 = Trigger.from(transformedThenXmlType("UTF-8"), KEY, LIMIT);
+        assertFalse(utf8.json());
+        assertTrue(utf8.payload(), utf8.payload().contains("<name>José</name>"));
+    }
+
+    @Test
+    public void recordedCharsetIsUsedOnlyForTheReplacementCharacter() throws Exception {
+        String lost = "{\"name\":\"Jos\uFFFD\"}";
+        // A UTF 8 or US ASCII record, an empty one and one that is not known are not checked.
+        for (String record : new String[]{"UTF-8", "utf8", "US-ASCII", "", " ", "x-not-a-charset", null}) {
+            MessageContext context = jsonStream(lost.getBytes(StandardCharsets.UTF_8));
+            contentType(context, "application/json");
+            recorded(context, record);
+            assertEquals(String.valueOf(record), lost, Trigger.from(context, KEY, LIMIT).payload());
+        }
+
+        MessageContext context = jsonStream(lost.getBytes(StandardCharsets.UTF_8));
+        contentType(context, "application/json");
+        recorded(context, "latin1");
+        assertRefused(context, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CHARSET_LOST, KEY, "ISO-8859-1"));
+
+        MessageContext kept = jsonStream("{\"name\":\"José\"}".getBytes(StandardCharsets.UTF_8));
+        contentType(kept, "application/json");
+        recorded(kept, "ISO-8859-1");
+        assertEquals("{\"name\":\"José\"}", Trigger.from(kept, KEY, LIMIT).payload());
+
+        MessageContext xml = Contexts.xml("<name>Jos\uFFFD</name>");
+        contentType(xml, "application/xml");
+        recorded(xml, "UTF-16");
+        assertRefused(xml, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CHARSET_LOST, KEY, "UTF-16"));
+    }
+
+    @Test
+    public void sizeOfAUtf8StreamIsItsByteCount() throws Exception {
+        byte[] bytes = "{\"a\":\"é € 😀\"}".getBytes(StandardCharsets.UTF_8);
+        MessageContext context = jsonStream(bytes);
+        contentType(context, "application/json; charset=UTF-8");
+
+        assertEquals("{\"a\":\"é € 😀\"}", Trigger.from(context, KEY, bytes.length).payload());
+        assertRefused(context, bytes.length - 1, String.format(SuspendConstants.MSG_TRIGGER_TOO_LARGE, KEY,
+                (long) bytes.length, (long) bytes.length - 1));
+    }
+
+    /**
+     * A JSON callback in the charset, an enrich with a json-eval target that reads the stream as UTF 8, then
+     * the messageType property that removes the charset from the content type.
+     */
+    private static MessageContext enrichedThenJsonType(String charset) throws Exception {
+        MessageContext context = Contexts.xml("<a/>");
+        PayloadMatrix.arrive(axis2(context), "application/json; charset=" + charset,
+                "{\"name\":\"José\",\"note\":\"José\"}".getBytes(charset), new HashMap<String, String>());
+        PayloadMatrix.mediator("<enrich><source type=\"inline\" clone=\"true\">{\"enriched\":\"ok\"}</source>"
+                + "<target xpath=\"json-eval($.name)\"/></enrich>").mediate(context);
+        PayloadMatrix.mediator("<property name=\"messageType\" value=\"application/json\" scope=\"axis2\"/>")
+                .mediate(context);
+        assertEquals("application/json", axis2(context).getProperty(Constants.Configuration.CONTENT_TYPE));
+        return context;
+    }
+
+    /**
+     * A JSON callback in the charset, an XSLT that copies the body, then the messageType property for XML.
+     */
+    private static MessageContext transformedThenXmlType(String charset) throws Exception {
+        Entry copy = new Entry("copy");
+        copy.setType(Entry.INLINE_XML);
+        copy.setValue(TestUtils.createOMElement("<xsl:stylesheet version=\"1.0\" "
+                + "xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"@*|node()\">"
+                + "<xsl:copy><xsl:apply-templates select=\"@*|node()\"/></xsl:copy></xsl:template>"
+                + "</xsl:stylesheet>"));
+        Map<String, Entry> entries = new HashMap<>();
+        entries.put("copy", copy);
+        MessageContext context = TestUtils.getAxis2MessageContext("<a/>", entries);
+        PayloadMatrix.arrive(axis2(context), "application/json; charset=" + charset,
+                "{\"name\":\"José\"}".getBytes(charset), new HashMap<String, String>());
+        PayloadMatrix.mediator("<xslt key=\"copy\"/>").mediate(context);
+        PayloadMatrix.mediator("<property name=\"messageType\" value=\"application/xml\" scope=\"axis2\"/>")
+                .mediate(context);
+        assertFalse(JsonUtil.hasAJsonPayload(axis2(context)));
+        assertEquals("application/xml", axis2(context).getProperty(Constants.Configuration.CONTENT_TYPE));
+        return context;
+    }
+
+    private static void recorded(MessageContext context, String charset) {
+        axis2(context).setProperty(Constants.Configuration.CHARACTER_SET_ENCODING, charset);
+    }
+
+    @Test
+    public void sizeCountsTheStoredUtf8BytesOfALatin1Body() throws Exception {
+        String body = "{\"a\":\"éééééééééé\"}";
+        byte[] latin1 = body.getBytes(StandardCharsets.ISO_8859_1);
+        long stored = body.getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(latin1.length < stored - 1);
+        MessageContext context = jsonStream(latin1);
+        contentType(context, "application/json; charset=ISO-8859-1");
+
+        assertEquals(body, Trigger.from(context, KEY, stored).payload());
+        assertRefused(context, stored - 1, String.format(SuspendConstants.MSG_TRIGGER_TOO_LARGE, KEY, stored,
+                stored - 1));
+    }
+
+    @Test
+    public void sizeCountsTheStoredUtf8BytesOfAUtf16Body() throws Exception {
+        String body = "{\"a\":\"abcdefghij\"}";
+        byte[] utf16 = body.getBytes(StandardCharsets.UTF_16);
+        long stored = body.getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(utf16.length > stored);
+        MessageContext context = jsonStream(utf16);
+        contentType(context, "application/json; charset=UTF-16");
+
+        assertEquals(body, Trigger.from(context, KEY, stored).payload());
+        assertRefused(context, stored - 1, String.format(SuspendConstants.MSG_TRIGGER_TOO_LARGE, KEY, stored,
+                stored - 1));
+    }
+
+    @Test
+    public void jsonWithoutItsStreamAndTwoElementsRefused() throws Exception {
+        MessageContext context = Contexts.xml("<first/>");
+        context.getEnvelope().getBody().addChild(TestUtils.createOMElement("<second/>"));
+        contentType(context, "application/json");
+
+        assertRefused(context, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_MULTIPLE_ELEMENTS, KEY));
+    }
+
+    private static MessageContext jsonStream(byte[] bytes) throws Exception {
+        MessageContext context = Contexts.xml("<a/>");
+        JsonUtil.getNewJsonPayload(axis2(context), new ByteArrayInputStream(bytes), true, true);
+        return context;
+    }
+
+    private static org.apache.axis2.context.MessageContext axis2(MessageContext context) {
+        return ((Axis2MessageContext) context).getAxis2MessageContext();
     }
 
     private static void assertRefused(MessageContext context, long limit, String message) {

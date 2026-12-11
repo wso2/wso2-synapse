@@ -148,7 +148,8 @@ public class SettleDrainTest {
     public void finishFailureNamesDestroySequence() throws Exception {
         SuspendMessageStore store = localStore();
         store.suspend(parkedWithOutcomes(KEY), 1);
-        store.entries.get(KEY).context().setConfiguration(null);
+        // A sequence lookup that fails is handled in the run, so the run is made to fail before it.
+        store.entries.get(KEY).context().setEnvironment(null);
 
         store.destroy();
 
@@ -168,7 +169,8 @@ public class SettleDrainTest {
         SuspendMessageStore store = localStore();
         store.onDestroySequence = null;
         store.suspend(parkedWithOutcomes(KEY), 1);
-        store.entries.get(KEY).context().setConfiguration(null);
+        // A sequence lookup that fails is handled in the run, so the run is made to fail before it.
+        store.entries.get(KEY).context().setEnvironment(null);
 
         store.destroy();
 
@@ -202,9 +204,16 @@ public class SettleDrainTest {
         final AtomicInteger passes = new AtomicInteger(0);
         final CountDownLatch blocked = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
+        final CountDownLatch thirdPass = new CountDownLatch(1);
+        final CountDownLatch suspendEnded = new CountDownLatch(1);
         store.stepHook = step -> {
             if (SuspendMessageStore.SETTLE_PASS.equals(step)) {
-                passes.incrementAndGet();
+                // The destroy waits at its third pass until the suspend has refused, so a slow machine
+                // cannot let the destroy reach its bound first.
+                if (passes.incrementAndGet() == 3) {
+                    thirdPass.countDown();
+                    await(suspendEnded);
+                }
             } else if (SuspendMessageStore.AFTER_PUT.equals(step)) {
                 blocked.countDown();
                 await(release);
@@ -217,7 +226,7 @@ public class SettleDrainTest {
         assertEquals(State.REGISTERING, entry.state());
 
         Thread destroyer = start(store::destroy);
-        awaitTrue("destroy did not start another pass", () -> passes.get() >= 3);
+        assertTrue("destroy did not start a third pass", thirdPass.await(10, TimeUnit.SECONDS));
 
         assertTrue(destroyer.isAlive());
         assertEquals(State.REGISTERING, entry.state());
@@ -226,6 +235,7 @@ public class SettleDrainTest {
 
         release.countDown();
         join(suspender.thread);
+        suspendEnded.countDown();
         join(destroyer);
 
         assertTrue(suspender.thrown.get() instanceof SynapseException);
@@ -864,16 +874,28 @@ public class SettleDrainTest {
             final ParkedEntry fromMap = store.entries.get(entry.key());
             final ParkedEntry fromQueue = store.destroyQueue.poll();
             assertSame(entry, fromQueue);
+            final AtomicReference<Throwable> settleError = new AtomicReference<>();
+            final AtomicReference<Throwable> queueError = new AtomicReference<>();
             Thread settle = start(() -> {
-                await(barrier);
-                store.finish(fromMap);
+                try {
+                    await(barrier);
+                    store.finish(fromMap);
+                } catch (Throwable t) {
+                    settleError.set(t);
+                }
             });
             Thread queue = start(() -> {
-                await(barrier);
-                store.finish(fromQueue);
+                try {
+                    await(barrier);
+                    store.finish(fromQueue);
+                } catch (Throwable t) {
+                    queueError.set(t);
+                }
             });
             join(settle);
             join(queue);
+            assertNull(settleError.get());
+            assertNull(queueError.get());
             assertEquals(entry.key(), 1, Collections.frequency(runs, "DESTROY(" + entry.key() + ")"));
         }
 

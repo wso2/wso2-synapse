@@ -62,6 +62,8 @@ public class DispatcherTest {
             latch.countDown();
             assertTrue(done.await(5, TimeUnit.SECONDS));
         } finally {
+            // A failed assertion must not leave the worker of the gated executor waiting on the latch.
+            latch.countDown();
             executor.shutdown();
         }
         assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
@@ -150,6 +152,8 @@ public class DispatcherTest {
             latch.countDown();
             assertTrue(done.await(5, TimeUnit.SECONDS));
         } finally {
+            // A failed assertion must not leave the worker of the gated executor waiting on the latch.
+            latch.countDown();
             executor.shutdown();
         }
         assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));

@@ -27,6 +27,7 @@ import org.apache.synapse.SynapseException;
 import org.apache.synapse.continuation.ContinuationStackManager;
 import org.apache.synapse.core.SynapseEnvironment;
 import org.apache.synapse.core.axis2.Axis2MessageContext;
+import org.apache.synapse.mediators.builtin.CallMediator;
 import org.apache.synapse.mediators.eip.EIPConstants;
 import org.apache.synapse.message.MessageConsumer;
 import org.apache.synapse.message.MessageProducer;
@@ -327,13 +328,17 @@ public class SuspendMessageStore extends AbstractMessageStore {
      * on another thread. So the store parks a copy that only the resumed flow uses, and the request
      * message is left to the thread that brought it. The copy keeps the message id and the
      * correlation id of the request. The clone helper leaves out the From address, the FaultTo address
-     * and the RelatesTo values, so the store sets these three on the copy from the request.
+     * and the RelatesTo values, so the store sets these three on the copy from the request. A blocking call
+     * leaves its source and target flags on the message, and the resume would apply that call again over
+     * the callback, so the copy carries no such flag.
      */
     private MessageContext copyForParking(MessageContext synCtx) throws AxisFault {
         MessageContext copy = MessageHelper.cloneMessageContext(synCtx, true, true, true, false);
         if (synCtx.getProperty(EIPConstants.AGGREGATE_CORRELATION) == null) {
             copy.getPropertyKeySet().remove(EIPConstants.AGGREGATE_CORRELATION);
         }
+        copy.getPropertyKeySet().remove(CallMediator.IS_SOURCE_AVAILABLE);
+        copy.getPropertyKeySet().remove(CallMediator.IS_TARGET_AVAILABLE);
         org.apache.axis2.context.MessageContext request = ((Axis2MessageContext) synCtx).getAxis2MessageContext();
         ((Axis2MessageContext) copy).getAxis2MessageContext().setMessageID(request.getMessageID());
         copy.setFrom(synCtx.getFrom());

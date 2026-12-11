@@ -18,8 +18,16 @@
 
 package org.apache.synapse.message.store.impl.suspend;
 
+import org.apache.axiom.om.OMAbstractFactory;
 import org.apache.axiom.om.OMElement;
 import org.apache.axiom.om.OMException;
+import org.apache.axiom.om.ds.ByteArrayDataSource;
+import org.apache.axiom.soap.SOAP11Constants;
+import org.apache.axiom.soap.SOAP12Constants;
+import org.apache.axiom.soap.SOAPEnvelope;
+import org.apache.axiom.soap.SOAPFactory;
+import org.apache.axiom.soap.SOAPHeader;
+import org.apache.axiom.soap.SOAPHeaderBlock;
 import org.apache.axis2.Constants;
 import org.apache.synapse.Mediator;
 import org.apache.synapse.MessageContext;
@@ -27,6 +35,7 @@ import org.apache.synapse.SynapseConstants;
 import org.apache.synapse.SynapseException;
 import org.apache.synapse.commons.json.JsonUtil;
 import org.apache.synapse.continuation.SeqContinuationState;
+import org.apache.synapse.core.SynapseEnvironment;
 import org.apache.synapse.core.axis2.Axis2MessageContext;
 import org.apache.synapse.core.axis2.Axis2Sender;
 import org.apache.synapse.core.axis2.ResponseState;
@@ -38,7 +47,12 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -46,14 +60,17 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
+import javax.xml.namespace.QName;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
@@ -164,6 +181,138 @@ public class OutcomeRunnerTest {
             assertEquals(type, axis2(context).getProperty(Constants.Configuration.MESSAGE_TYPE));
             assertEquals(type, axis2(context).getProperty(Constants.Configuration.CONTENT_TYPE));
         }
+    }
+
+    @Test
+    public void headerBlocksMoveToASoap12Envelope() throws Exception {
+        MessageContext context = Contexts.xml("<a/>");
+        axis2(context).setEnvelope(envelopeWithHeaderBlock(OMAbstractFactory.getSOAP11Factory()));
+
+        OutcomeRunner.installPayload(context, Trigger.of("<result>ok</result>", "application/soap+xml", null), KEY);
+
+        assertEquals(SOAP12Constants.SOAP_ENVELOPE_NAMESPACE_URI,
+                context.getEnvelope().getNamespace().getNamespaceURI());
+        assertHeaderBlockKept(context);
+    }
+
+    @Test
+    public void headerBlocksMoveToASoap11Envelope() throws Exception {
+        MessageContext context = Contexts.xml("<a/>");
+        axis2(context).setEnvelope(envelopeWithHeaderBlock(OMAbstractFactory.getSOAP12Factory()));
+
+        OutcomeRunner.installPayload(context, Trigger.of("<result>ok</result>", "text/xml", null), KEY);
+
+        assertEquals(SOAP11Constants.SOAP_ENVELOPE_NAMESPACE_URI,
+                context.getEnvelope().getNamespace().getNamespaceURI());
+        assertHeaderBlockKept(context);
+    }
+
+    @Test
+    public void notFoundMessageTakesTheSoapVersionOfThePayload() throws Exception {
+        Map<String, String> versions = new HashMap<>();
+        versions.put("text/xml", SOAP11Constants.SOAP_ENVELOPE_NAMESPACE_URI);
+        versions.put("application/soap+xml", SOAP12Constants.SOAP_ENVELOPE_NAMESPACE_URI);
+        for (Map.Entry<String, String> version : versions.entrySet()) {
+            MessageContext context = OrphanContextFactory.create(environment,
+                    Trigger.of("<result>ok</result>", version.getKey(), null), STORE, KEY, "CALLBACK_KEY",
+                    SuspendConstants.REASON_NOT_FOUND);
+
+            assertEquals(version.getValue(), context.getEnvelope().getNamespace().getNamespaceURI());
+            assertEquals(1, children(context));
+            assertEquals("result", context.getEnvelope().getBody().getFirstElement().getLocalName());
+            assertEquals(version.getKey(), axis2(context).getProperty(Constants.Configuration.MESSAGE_TYPE));
+        }
+    }
+
+    @Test
+    public void mustUnderstandAndActorMoveToASoap12Envelope() throws Exception {
+        MessageContext context = Contexts.xml("<a/>");
+        axis2(context).setEnvelope(envelopeWithTargetedHeaderBlock(OMAbstractFactory.getSOAP11Factory()));
+
+        OutcomeRunner.installPayload(context, Trigger.of("<result>ok</result>", "application/soap+xml", null), KEY);
+
+        assertEquals(SOAP12Constants.SOAP_ENVELOPE_NAMESPACE_URI,
+                context.getEnvelope().getNamespace().getNamespaceURI());
+        assertTargetedHeaderBlockKept(context, SOAP12Constants.SOAP_ENVELOPE_NAMESPACE_URI,
+                SOAP12Constants.SOAP_ROLE);
+    }
+
+    @Test
+    public void mustUnderstandAndRoleMoveToASoap11Envelope() throws Exception {
+        MessageContext context = Contexts.xml("<a/>");
+        axis2(context).setEnvelope(envelopeWithTargetedHeaderBlock(OMAbstractFactory.getSOAP12Factory()));
+
+        OutcomeRunner.installPayload(context, Trigger.of("<result>ok</result>", "text/xml", null), KEY);
+
+        assertEquals(SOAP11Constants.SOAP_ENVELOPE_NAMESPACE_URI,
+                context.getEnvelope().getNamespace().getNamespaceURI());
+        assertTargetedHeaderBlockKept(context, SOAP11Constants.SOAP_ENVELOPE_NAMESPACE_URI,
+                SOAP11Constants.ATTR_ACTOR);
+    }
+
+    @Test
+    public void runtimeFailureOfTheSoapChangeGivesTheInstallFailedText() throws Exception {
+        MessageContext context = Contexts.xml("<a/>");
+        // A header block whose content is not well formed fails at runtime when the converter copies it.
+        SOAPFactory factory = OMAbstractFactory.getSOAP11Factory();
+        SOAPEnvelope envelope = factory.getDefaultEnvelope();
+        envelope.getHeader().addChild(factory.createSOAPHeaderBlock("token", factory.createOMNamespace("urn:test",
+                "t"), new ByteArrayDataSource("<t:token xmlns:t=\"urn:test\">".getBytes(StandardCharsets.UTF_8),
+                "UTF-8")));
+        axis2(context).setEnvelope(envelope);
+
+        try {
+            OutcomeRunner.installPayload(context, Trigger.of("<result>ok</result>", "application/soap+xml", null),
+                    KEY);
+            fail("the install must fail");
+        } catch (SynapseException e) {
+            assertTrue(e.getMessage(), e.getMessage().startsWith(String.format(
+                    SuspendConstants.MSG_PAYLOAD_INSTALL_FAILED, KEY, "")));
+            assertTrue(String.valueOf(e.getCause()), e.getCause() instanceof RuntimeException);
+        }
+    }
+
+    private static SOAPEnvelope envelopeWithHeaderBlock(SOAPFactory factory) {
+        SOAPEnvelope envelope = factory.getDefaultEnvelope();
+        SOAPHeaderBlock block = envelope.getHeader().addHeaderBlock("token",
+                factory.createOMNamespace("urn:test", "t"));
+        block.setText("abc");
+        envelope.getBody().addChild(factory.createOMElement("old", null));
+        return envelope;
+    }
+
+    /**
+     * A header block with mustUnderstand set and the actor of SOAP 1.1 or the role of SOAP 1.2.
+     */
+    private static SOAPEnvelope envelopeWithTargetedHeaderBlock(SOAPFactory factory) {
+        SOAPEnvelope envelope = envelopeWithHeaderBlock(factory);
+        SOAPHeaderBlock block = (SOAPHeaderBlock) envelope.getHeader()
+                .getFirstChildWithName(new QName("urn:test", "token"));
+        block.setMustUnderstand("1");
+        block.setRole("urn:test:gateway");
+        return envelope;
+    }
+
+    private static void assertHeaderBlockKept(MessageContext context) {
+        SOAPHeader header = context.getEnvelope().getHeader();
+        assertNotNull(header);
+        OMElement block = header.getFirstChildWithName(new QName("urn:test", "token"));
+        assertNotNull("the header block of the parked request", block);
+        assertEquals("abc", block.getText());
+        assertEquals(1, children(context));
+        assertEquals("result", context.getEnvelope().getBody().getFirstElement().getLocalName());
+    }
+
+    private static void assertTargetedHeaderBlockKept(MessageContext context, String soapNamespace,
+                                                      String targetAttribute) {
+        assertHeaderBlockKept(context);
+        SOAPHeaderBlock block = (SOAPHeaderBlock) context.getEnvelope().getHeader()
+                .getFirstChildWithName(new QName("urn:test", "token"));
+        assertTrue("mustUnderstand is kept", block.getMustUnderstand());
+        assertEquals("urn:test:gateway", block.getRole());
+        String mustUnderstand = block.getAttributeValue(new QName(soapNamespace, SOAP11Constants.ATTR_MUSTUNDERSTAND));
+        assertTrue(mustUnderstand, "1".equals(mustUnderstand) || "true".equals(mustUnderstand));
+        assertEquals("urn:test:gateway", block.getAttributeValue(new QName(soapNamespace, targetAttribute)));
     }
 
     @Test
@@ -537,6 +686,146 @@ public class OutcomeRunnerTest {
         assertEquals(1, logLines.count(line));
         assertSame(failure, logLines.record(line).getThrown());
         assertNull(axis2(context).getProperty(SynapseConstants.HTTP_SC));
+    }
+
+    @Test
+    public void timeoutSequenceWhoseLookupThrowsTakesThePathOfAMissingSequence() throws Exception {
+        MessageContext context = parked();
+        SynapseException failure = new SynapseException("registry sequence cannot be built");
+        deploy(context, TIMEOUT_SEQ, failingLookup(TIMEOUT_SEQ, failure));
+        String lookupLine = "Suspending store [S] could not look up the sequence [PendingTimeoutSeq] for key [k1],"
+                + " it is treated as not deployed";
+        String line = "Suspending store [S] timed out key [k1], no outcome sequence deployed, answering 503";
+
+        OutcomeRunner.run(OutcomeRunner.Mode.TIMEOUT, context, store, KEY);
+
+        assertEquals(Collections.<Object>singletonList(503), transport.sent());
+        assertEquals(1, logLines.count(lookupLine));
+        assertEquals(Level.SEVERE, logLines.record(lookupLine).getLevel());
+        assertSame(failure, logLines.record(lookupLine).getThrown());
+        assertEquals(1, logLines.count(line));
+        assertTrue(runs.isEmpty());
+    }
+
+    @Test
+    public void destroySequenceWhoseLookupThrowsFallsBackToTheTimeoutSequence() throws Exception {
+        MessageContext context = parked();
+        SynapseException failure = new SynapseException("registry sequence cannot be built");
+        deploy(context, DESTROY_SEQ, failingLookup(DESTROY_SEQ, failure));
+        deploy(context, TIMEOUT_SEQ, recording(TIMEOUT_SEQ));
+        String lookupLine = "Suspending store [S] could not look up the sequence [PendingDestroySeq] for key [k1],"
+                + " it is treated as not deployed";
+
+        OutcomeRunner.run(OutcomeRunner.Mode.DESTROY, context, store, KEY);
+
+        assertEquals(Collections.singletonList(TIMEOUT_SEQ), runs);
+        assertEquals(1, logLines.count(lookupLine));
+        assertSame(failure, logLines.record(lookupLine).getThrown());
+        assertEquals(1, logLines.count("Suspending store [S] destroying key [k1], running PendingTimeoutSeq"));
+        assertTrue(transport.sent().isEmpty());
+
+        MessageContext second = parked();
+        deploy(second, DESTROY_SEQ, failingLookup(DESTROY_SEQ, failure));
+        deploy(second, TIMEOUT_SEQ, failingLookup(TIMEOUT_SEQ, failure));
+
+        OutcomeRunner.run(OutcomeRunner.Mode.DESTROY, second, store, KEY);
+
+        assertEquals(Arrays.<Object>asList(503), transport.sent());
+        assertEquals(1, logLines.count(
+                "Suspending store [S] destroying key [k1], no outcome sequence deployed, answering 503"));
+    }
+
+    @Test
+    public void orphanSequenceWhoseLookupThrowsRunsNothing() throws Exception {
+        SynapseException failure = new SynapseException("registry sequence cannot be built");
+        environment.getSynapseConfiguration().addSequence(ORPHAN_SEQ, failingLookup(ORPHAN_SEQ, failure));
+        MessageContext context = OrphanContextFactory.create(environment,
+                Trigger.of(BODY, "application/json", null), STORE, KEY, Contexts.CORRELATION_PROPERTY,
+                SuspendConstants.REASON_NOT_FOUND);
+        String lookupLine = "Suspending store [S] could not look up the sequence [CallbackOrphanSeq] for key [k1],"
+                + " it is treated as not deployed";
+
+        OutcomeRunner.run(OutcomeRunner.Mode.ORPHAN, context, store, KEY);
+
+        assertEquals(Arrays.asList(lookupLine,
+                "Suspending store [S] no parked flow for key [k1], reason NOT_FOUND, no sequence to run"),
+                logLines.lines);
+        assertSame(failure, logLines.record(lookupLine).getThrown());
+        assertTrue(transport.sent().isEmpty());
+    }
+
+    /**
+     * The JSON payload goes into the message as UTF 8 bytes whatever the default charset of the JVM is. The
+     * default charset is fixed when a JVM starts, so the install runs in a JVM started with another one.
+     */
+    @Test
+    public void jsonIsInstalledInUtf8WhateverTheDefaultCharset() throws Exception {
+        String java = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
+        Process child = new ProcessBuilder(java, "-Dfile.encoding=ISO-8859-1", "-cp",
+                System.getProperty("java.class.path"), InstallInAnotherCharset.class.getName())
+                .redirectErrorStream(true).start();
+        List<String> lines = new ArrayList<>();
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(child.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                lines.add(line);
+            }
+        }
+        assertTrue(child.waitFor(60, TimeUnit.SECONDS));
+        assertEquals(lines.toString(), 0, child.exitValue());
+        String charset = valueOf(lines, InstallInAnotherCharset.CHARSET);
+        assertNotNull(lines.toString(), charset);
+        assertEquals("the default charset of the child JVM", "ISO-8859-1", charset);
+        assertEquals(hex(InstallInAnotherCharset.JSON.getBytes(StandardCharsets.UTF_8)),
+                valueOf(lines, InstallInAnotherCharset.BYTES));
+    }
+
+    /**
+     * Runs in its own JVM. It installs a JSON payload with characters outside ISO-8859-1 and prints the
+     * default charset and the bytes of the JSON stream.
+     */
+    public static final class InstallInAnotherCharset {
+
+        static final String JSON = "{\"name\":\"caf\u00e9 \u20ac \u0dc3\"}";
+        static final String CHARSET = "charset=";
+        static final String BYTES = "bytes=";
+
+        public static void main(String[] args) throws Exception {
+            MessageContext context = Contexts.xml("<a/>");
+            OutcomeRunner.installPayload(context, Trigger.of(JSON, "application/json", null), KEY);
+            System.out.println(CHARSET + Charset.defaultCharset().name());
+            System.out.println(BYTES + hex(JsonUtil.jsonPayloadToByteArray(axis2(context))));
+            System.exit(0);
+        }
+    }
+
+    private static String valueOf(List<String> lines, String prefix) {
+        for (String line : lines) {
+            if (line.startsWith(prefix)) {
+                return line.substring(prefix.length());
+            }
+        }
+        return null;
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder text = new StringBuilder();
+        for (byte b : bytes) {
+            text.append(String.format("%02x", b));
+        }
+        return text.toString();
+    }
+
+    private static SequenceMediator failingLookup(String name, RuntimeException failure) {
+        SequenceMediator sequence = new SequenceMediator() {
+            @Override
+            public void init(SynapseEnvironment environment) {
+                throw failure;
+            }
+        };
+        sequence.setName(name);
+        return sequence;
     }
 
     @Test

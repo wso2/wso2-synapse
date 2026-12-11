@@ -165,6 +165,8 @@ public final class SuspendConstants {
             "Suspending store [%s] sweep failed, %s";
     public static final String LOG_ENTRY_STORE_MISSING =
             "Suspending store [%s] named by a callback entry for key [%s] is not deployed on this node, entry removed";
+    public static final String LOG_SEQUENCE_LOOKUP_FAILED =
+            "Suspending store [%s] could not look up the sequence [%s] for key [%s], it is treated as not deployed";
     public static final String MSG_PAYLOAD_INSTALL_FAILED =
             "Suspending store could not install the trigger payload for key [%s], %s";
     public static final String LOG_RESPONSE_SEND_FAILED =
@@ -203,6 +205,14 @@ public final class SuspendConstants {
             "Callback trigger for key [%s] refused, the body has more than one element";
     public static final String MSG_TRIGGER_READ_FAILED =
             "Callback trigger for key [%s] refused, the body could not be read, %s";
+    public static final String MSG_TRIGGER_CHARSET_UNKNOWN =
+            "Callback trigger for key [%s] refused, charset [%s] is not known";
+    public static final String MSG_TRIGGER_CHARSET_INVALID =
+            "Callback trigger for key [%s] refused, the body is not valid in charset [%s]";
+    public static final String MSG_TRIGGER_CHARSET_LOST =
+            "Callback trigger for key [%s] refused, the text of charset [%s] is lost in the XML form of the JSON body";
+    public static final String MSG_TRIGGER_CHARSET_AMBIGUOUS =
+            "Callback trigger for key [%s] refused, the content type names charset [%s] but the body reads as UTF-8";
     public static final String MSG_TRIGGER_TOO_LARGE =
             "Callback trigger for key [%s] refused, %d bytes exceed the limit of %d bytes";
     public static final String LOG_SHUTDOWN_DRAIN_STARTED =

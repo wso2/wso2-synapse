@@ -40,6 +40,15 @@ public interface CallbackTable {
 
         void commit() throws SuspendRegistryException;
 
+        /**
+         * Ends the transaction and gives its connection back. It is called once, after a commit or after a
+         * failure. It returns true only when the outcome is known: the commit went through, or the rollback
+         * of a failed transaction is confirmed. It returns false when the outcome is not known. The writer
+         * runs the statements of a failed transaction again only when this returns true, and counts an
+         * unchecked exception from it as false.
+         *
+         * @return true after a commit or a confirmed rollback, false when the outcome is not known
+         */
         boolean end();
     }
 }

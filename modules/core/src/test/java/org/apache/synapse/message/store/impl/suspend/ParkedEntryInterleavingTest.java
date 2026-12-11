@@ -428,6 +428,7 @@ public class ParkedEntryInterleavingTest {
             read.release();
             join(tick);
 
+            assertNull(tick.thrown.get());
             assertTrue(table.holds(id));
             assertFalse(table.calls().contains("begin"));
             assertEquals(10, store.dispatcher.permits.availablePermits());

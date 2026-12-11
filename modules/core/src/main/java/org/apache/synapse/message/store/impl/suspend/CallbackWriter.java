@@ -37,11 +37,15 @@ public final class CallbackWriter {
 
     private static final Log log = LogFactory.getLog(CallbackWriter.class);
 
+    static final String BEFORE_QUEUE = "BEFORE_QUEUE";
+    static final String AFTER_QUEUE = "AFTER_QUEUE";
+
     private final CallbackTable table;
     final LinkedBlockingQueue<Ticket> queue = new LinkedBlockingQueue<>();
     private volatile boolean stopped;
     private volatile Thread thread;
     private boolean batchForm;
+    StepHook stepHook = step -> { };
 
     public CallbackWriter(CallbackTable table) {
         this.table = table;
@@ -78,7 +82,7 @@ public final class CallbackWriter {
             throw new SuspendRegistryException(SuspendConstants.MSG_WRITER_STOPPED);
         }
         Ticket ticket = new Ticket(record, 0, sizeOf(record));
-        queue.add(ticket);
+        enqueue(ticket);
         try {
             ticket.get(waitMillis, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
@@ -99,8 +103,22 @@ public final class CallbackWriter {
             ticket.completeExceptionally(new SuspendRegistryException(SuspendConstants.MSG_WRITER_STOPPED));
             return ticket;
         }
-        queue.add(ticket);
+        enqueue(ticket);
         return ticket;
+    }
+
+    /**
+     * A ticket added after stop has emptied the queue is never taken. So the stop flag is read again after
+     * the add, and a ticket that is still in the queue then fails at once. A ticket that stop or the writer
+     * took from the queue is completed there, so every ticket completes once.
+     */
+    private void enqueue(Ticket ticket) {
+        stepHook.at(BEFORE_QUEUE);
+        queue.add(ticket);
+        stepHook.at(AFTER_QUEUE);
+        if (stopped && queue.remove(ticket)) {
+            ticket.completeExceptionally(new SuspendRegistryException(SuspendConstants.MSG_WRITER_STOPPED));
+        }
     }
 
     private void loop() {
