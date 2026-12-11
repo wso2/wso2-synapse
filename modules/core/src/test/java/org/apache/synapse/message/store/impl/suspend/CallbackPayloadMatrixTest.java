@@ -18,6 +18,8 @@
 
 package org.apache.synapse.message.store.impl.suspend;
 
+import org.apache.axiom.om.OMElement;
+import org.apache.axiom.om.util.AXIOMUtil;
 import org.apache.synapse.Mediator;
 import org.apache.synapse.MessageContext;
 import org.apache.synapse.SynapseException;
@@ -27,6 +29,7 @@ import org.apache.synapse.message.store.impl.suspend.PayloadMatrix.Flow;
 import org.apache.synapse.message.store.impl.suspend.PayloadMatrix.Report;
 import org.apache.synapse.message.store.impl.suspend.PayloadMatrix.Result;
 import org.apache.synapse.message.store.impl.suspend.PayloadMatrix.Seen;
+import org.apache.synapse.mediators.AbstractMediator;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -44,6 +47,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import javax.xml.stream.XMLStreamException;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
@@ -156,6 +160,14 @@ public class CallbackPayloadMatrixTest {
         }
 
         Expected expected = form.expected(name, callback, REPORT);
+        // An accepted callback resumes the flow once, a refused one resumes nothing.
+        int runs = refusal == null ? 1 : 0;
+        if (flow.resumed.size() != runs) {
+            REPORT.add(name, "ERROR", false, "the resumed flow ran " + flow.resumed.size() + " times",
+                    expected.describe(), "");
+            assertTrue(name + ": the resumed flow ran " + flow.resumed.size() + " times, expected " + runs, false);
+            return;
+        }
         Seen seen = flow.resumed.isEmpty() ? null : flow.resumed.get(0);
         Result result = PayloadMatrix.grade(expected, refusal, seen, SuspendConstants.HEADERS_KEEP,
                 flow.atStore.isEmpty() ? Collections.<String, String>emptyMap() : flow.atStore.get(0).headers,
@@ -182,8 +194,9 @@ public class CallbackPayloadMatrixTest {
     enum State {
         AS_ARRIVED, ARRAY_AT_TOP, PRIMITIVE_AT_TOP, BUILT, ENRICH_XPATH_TARGET, PAYLOAD_FACTORY_JSON,
         PAYLOAD_FACTORY_XML, ENRICH_FROM_PROPERTY, ENRICH_JSON_TARGET, ENRICH_JSON_TARGET_THEN_JSON_TYPE,
-        ENRICH_ASCII_FROM_PROPERTY, CONTENT_TYPE_ONLY_CHANGED, BOTH_TYPES_CHANGED, EMPTY, TWO_TOP_ELEMENTS,
-        AT_SIZE_LIMIT, ONE_BYTE_OVER, GET_WITHOUT_BODY
+        ENRICH_ASCII_FROM_PROPERTY, BODY_REPLACED_STREAM_LEFT, CONTENT_TYPE_ONLY_CHANGED, BOTH_TYPES_CHANGED,
+        EMPTY, TWO_TOP_ELEMENTS, AT_SIZE_LIMIT, ONE_BYTE_OVER, GET_WITHOUT_BODY, WITHOUT_SOAP_ACTION,
+        XML_MESSAGE_TYPE
     }
 
     /**
@@ -202,13 +215,17 @@ public class CallbackPayloadMatrixTest {
         static final List<String> MEDIATOR_CHARSETS = Arrays.asList(null, "UTF-8", "UTF-16", "UTF-32",
                 "ISO-8859-1");
         static final String ASCII_TEXT = "plain!";
+        // The text of the element that replaces the body and leaves the stream. It is ASCII, so it reads the
+        // same in every charset, and it differs from the text of the stream that is left.
+        static final String REPLACED_TEXT = "replaced by a script";
 
         private static final List<State> JSON_CHARSET_STATES = Arrays.asList(State.AS_ARRIVED,
                 State.ARRAY_AT_TOP, State.PRIMITIVE_AT_TOP, State.BUILT, State.ENRICH_XPATH_TARGET,
                 State.CONTENT_TYPE_ONLY_CHANGED, State.BOTH_TYPES_CHANGED);
         private static final List<State> JSON_MEDIATOR_STATES = Arrays.asList(State.PAYLOAD_FACTORY_JSON,
                 State.PAYLOAD_FACTORY_XML, State.ENRICH_FROM_PROPERTY, State.ENRICH_JSON_TARGET,
-                State.ENRICH_JSON_TARGET_THEN_JSON_TYPE, State.ENRICH_ASCII_FROM_PROPERTY);
+                State.ENRICH_JSON_TARGET_THEN_JSON_TYPE, State.ENRICH_ASCII_FROM_PROPERTY,
+                State.BODY_REPLACED_STREAM_LEFT);
         private static final List<State> JSON_PLAIN_STATES = Collections.singletonList(State.EMPTY);
         private static final List<State> XML_CHARSET_STATES = Arrays.asList(State.AS_ARRIVED, State.BUILT,
                 State.CONTENT_TYPE_ONLY_CHANGED, State.BOTH_TYPES_CHANGED);
@@ -271,7 +288,15 @@ public class CallbackPayloadMatrixTest {
             forms.add(new Form(null, null, State.GET_WITHOUT_BODY));
             // The messageType property sets application/json on a body the engine kept as bytes.
             forms.add(new Form(null, null, State.BOTH_TYPES_CHANGED));
+            // A form post: the build sets the message type of a form. With the messageType property for XML
+            // after the build, the fields go on in their XML form.
             forms.add(new Form(PayloadMatrix.FORM, null, State.AS_ARRIVED));
+            forms.add(new Form(PayloadMatrix.FORM, null, State.XML_MESSAGE_TYPE));
+            // A text/xml post with no SOAPAction header is built as plain XML. The other text/xml forms
+            // carry the header, as a SOAP client sends it.
+            for (String charset : CHARSETS) {
+                forms.add(new Form("text/xml", charset, State.WITHOUT_SOAP_ACTION));
+            }
             for (String type : Arrays.asList("application/json", "application/xml")) {
                 forms.add(new Form(type, null, State.AT_SIZE_LIMIT));
                 forms.add(new Form(type, null, State.ONE_BYTE_OVER));
@@ -296,15 +321,21 @@ public class CallbackPayloadMatrixTest {
             String header = type == null ? null : PayloadMatrix.contentTypeHeader(type, charset);
             Map<String, String> callbackHeaders = new HashMap<>();
             callbackHeaders.put(PayloadMatrix.CALLBACK_HEADER, "c1");
+            if ("text/xml".equals(PayloadMatrix.mediaType(type)) && state != State.WITHOUT_SOAP_ACTION) {
+                callbackHeaders.put("SOAPAction", PayloadMatrix.SOAP_ACTION);
+            }
             try {
                 PayloadMatrix.arrive(PayloadMatrix.axis2(callback), state == State.GET_WITHOUT_BODY ? "GET" : "POST",
                         header, body(), callbackHeaders);
             } catch (Exception e) {
                 return "the engine builder failed: " + e;
             }
+            // A setup mediator that can not be built or that stops the flow fails the cell. Only an engine
+            // failure while a mediator runs means the engine can not build the body state.
+            List<Mediator> setup = mediators();
             try {
-                for (Mediator mediator : mediators()) {
-                    mediator.mediate(callback);
+                for (Mediator mediator : setup) {
+                    assertTrue(name() + ": the setup mediator continues", mediator.mediate(callback));
                 }
             } catch (Exception e) {
                 return "the engine failed to build the body state: " + e;
@@ -340,6 +371,8 @@ public class CallbackPayloadMatrixTest {
         private String keptText() {
             switch (state) {
                 case AS_ARRIVED:
+                case WITHOUT_SOAP_ACTION:
+                case XML_MESSAGE_TYPE:
                     return type == null ? null : PayloadMatrix.textFor(charset);
                 case ARRAY_AT_TOP:
                 case PRIMITIVE_AT_TOP:
@@ -356,6 +389,8 @@ public class CallbackPayloadMatrixTest {
                     return PayloadMatrix.NON_ASCII;
                 case ENRICH_ASCII_FROM_PROPERTY:
                     return ASCII_TEXT;
+                case BODY_REPLACED_STREAM_LEFT:
+                    return REPLACED_TEXT;
                 default:
                     return null;
             }
@@ -508,9 +543,19 @@ public class CallbackPayloadMatrixTest {
                     mediators.add(PayloadMatrix.mediator("<enrich><source type=\"property\" property=\"saved\"/>"
                             + "<target type=\"body\"/></enrich>"));
                     break;
+                case BODY_REPLACED_STREAM_LEFT:
+                    mediators.add(new ReplaceBodyLeaveStream("<jsonObject><script>" + REPLACED_TEXT
+                            + "</script></jsonObject>"));
+                    break;
                 case CONTENT_TYPE_ONLY_CHANGED:
+                    // This property does not build the body. On a node it runs before the build unless a
+                    // mediator before it built the body. The state is that second flow, the body is built.
                     mediators.add(PayloadMatrix.mediator("<property name=\"ContentType\" value=\"" + other
                             + "\" scope=\"axis2\"/>"));
+                    break;
+                case XML_MESSAGE_TYPE:
+                    mediators.add(PayloadMatrix.mediator("<property name=\"messageType\" value=\"application/xml\" "
+                            + "scope=\"axis2\"/>"));
                     break;
                 case BOTH_TYPES_CHANGED:
                     // The messageType property sets the content type and the Content-Type header too.
@@ -526,6 +571,32 @@ public class CallbackPayloadMatrixTest {
                     break;
             }
             return mediators;
+        }
+    }
+
+    /**
+     * Replaces the first element of the body the way a script mediator does with setPayloadXML: the new
+     * element is a plain element built from the text, and the JSON stream stays on the message. The element
+     * is built here, so a text that does not parse fails the cell and is not taken for an engine failure.
+     */
+    static final class ReplaceBodyLeaveStream extends AbstractMediator {
+
+        private final OMElement element;
+
+        ReplaceBodyLeaveStream(String xml) throws XMLStreamException {
+            this.element = AXIOMUtil.stringToOM(xml, true);
+        }
+
+        @Override
+        public boolean mediate(MessageContext context) {
+            OMElement first = context.getEnvelope().getBody().getFirstElement();
+            if (first == null) {
+                context.getEnvelope().getBody().addChild(element);
+            } else {
+                first.insertSiblingAfter(element);
+                first.detach();
+            }
+            return true;
         }
     }
 }

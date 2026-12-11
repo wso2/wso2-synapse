@@ -186,6 +186,15 @@ public class OutcomePayloadMatrixTest {
             flow.store.sweep();
         }
         Expected expected = form.expected(name, callback, REPORT);
+        // An accepted callback runs the not found sequence once, a refused one runs nothing.
+        int runs = refusal == null ? 1 : 0;
+        if (flow.notFound.size() != runs) {
+            REPORT.add(name, "ERROR", false, "the not found sequence ran " + flow.notFound.size() + " times",
+                    expected.describe(), "");
+            assertTrue(name + ": the not found sequence ran " + flow.notFound.size() + " times, expected " + runs,
+                    false);
+            return;
+        }
         Seen seen = flow.notFound.isEmpty() ? null : flow.notFound.get(0);
         Result result = PayloadMatrix.grade(expected, refusal, seen, null, null, null);
         REPORT.add(name, result, expected, null);

@@ -19,9 +19,12 @@
 package org.apache.synapse.message.store.impl.suspend;
 
 import org.apache.axiom.om.OMElement;
+import org.apache.axiom.om.OMOutputFormat;
+import org.apache.axiom.om.impl.llom.OMSourcedElementImpl;
 import org.apache.axis2.Constants;
 import org.apache.synapse.MessageContext;
 import org.apache.synapse.SynapseException;
+import org.apache.synapse.commons.json.JsonStreamFormatter;
 import org.apache.synapse.commons.json.JsonUtil;
 import org.apache.synapse.config.Entry;
 import org.apache.synapse.core.axis2.Axis2MessageContext;
@@ -29,6 +32,7 @@ import org.apache.synapse.mediators.TestUtils;
 import org.junit.Test;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
@@ -279,8 +283,16 @@ public class TriggerTest {
         MessageContext context = Contexts.xml("<a/>");
         Map<String, String> none = new HashMap<>();
         PayloadMatrix.arrive(axis2(context), null, new byte[]{1, 2, 3}, none);
-        assertEquals("application/xml", axis2(context).getProperty(Constants.Configuration.MESSAGE_TYPE));
+        // The build of a post with no Content-Type sets the message type of the bytes.
+        assertEquals("application/octet-stream",
+                axis2(context).getProperty(Constants.Configuration.MESSAGE_TYPE));
 
+        assertRefused(context, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CONTENT_TYPE, KEY,
+                "application/octet-stream"));
+
+        // A mediator that sets the XML message type keeps the body as bytes, the type of the bytes is named.
+        PayloadMatrix.mediator("<property name=\"messageType\" value=\"application/xml\" scope=\"axis2\"/>")
+                .mediate(context);
         assertRefused(context, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CONTENT_TYPE, KEY,
                 "application/octet-stream"));
 
@@ -361,6 +373,104 @@ public class TriggerTest {
         assertEquals("{\"a\":\"é € 😀\"}", Trigger.from(context, KEY, bytes.length).payload());
         assertRefused(context, bytes.length - 1, String.format(SuspendConstants.MSG_TRIGGER_TOO_LARGE, KEY,
                 (long) bytes.length, (long) bytes.length - 1));
+    }
+
+    @Test
+    public void jsonBodyReplacedByAPlainElementIsReadFromTheElement() throws Exception {
+        MessageContext context = replacedLeavingTheStream("{\"name\":\"old\"}".getBytes(StandardCharsets.UTF_8),
+                "<jsonObject><name>new</name></jsonObject>");
+        contentType(context, "application/json");
+
+        assertEquals("{\"name\":\"new\"}", Trigger.from(context, KEY, LIMIT).payload());
+
+        // The stream left under a named charset is not read: an ASCII element passes, other text in the
+        // element is refused as it is for any element under that charset.
+        byte[] latin1Stream = "{\"name\":\"Jos\u00e9\"}".getBytes(StandardCharsets.ISO_8859_1);
+        MessageContext latin1 = replacedLeavingTheStream(latin1Stream, "<jsonObject><name>new</name></jsonObject>");
+        contentType(latin1, "application/json; charset=ISO-8859-1");
+        recorded(latin1, "ISO-8859-1");
+        assertEquals("{\"name\":\"new\"}", Trigger.from(latin1, KEY, LIMIT).payload());
+
+        MessageContext notTold = replacedLeavingTheStream("{\"name\":\"old\"}".getBytes(StandardCharsets.UTF_8),
+                "<jsonObject><name>Jos\u00e9</name></jsonObject>");
+        contentType(notTold, "application/json; charset=ISO-8859-1");
+        assertRefused(notTold, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CHARSET_AMBIGUOUS, KEY,
+                "ISO-8859-1"));
+    }
+
+    @Test
+    public void xmlBodyReplacedByAPlainElementIsNotCheckedOnTheStreamLeft() throws Exception {
+        // The stream left is not valid UTF 8, which refuses a body that is still the XML form of the stream.
+        byte[] latin1 = "{\"name\":\"Jos\u00e9\"}".getBytes(StandardCharsets.ISO_8859_1);
+        MessageContext stillTheForm = jsonStream(latin1);
+        contentType(stillTheForm, "application/xml");
+        assertRefused(stillTheForm, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CHARSET_INVALID, KEY,
+                "UTF-8"));
+
+        MessageContext context = replacedLeavingTheStream(latin1, "<jsonObject><name>new</name></jsonObject>");
+        contentType(context, "application/xml");
+
+        Trigger trigger = Trigger.from(context, KEY, LIMIT);
+        assertFalse(trigger.json());
+        assertEquals("<jsonObject><name>new</name></jsonObject>", trigger.payload());
+    }
+
+    @Test
+    public void jsonPrimitiveIsReadFromTheElementTheEngineBuilt() throws Exception {
+        PayloadMatrix.assumeUtf8Default();
+        // The engine builds a value at the top of a JSON body as a plain element. It reads the stream with the
+        // default charset, which is UTF 8 in the product.
+        MessageContext utf8 = jsonStream("\"Jos\u00e9\"".getBytes(StandardCharsets.UTF_8));
+        assertFalse(utf8.getEnvelope().getBody().getFirstElement() instanceof OMSourcedElementImpl);
+        contentType(utf8, "application/json");
+        assertEquals("\"Jos\u00e9\"", Trigger.from(utf8, KEY, LIMIT).payload());
+
+        MessageContext latin1 = jsonStream("\"Jos\u00e9\"".getBytes(StandardCharsets.ISO_8859_1));
+        contentType(latin1, "application/json; charset=ISO-8859-1");
+        assertRefused(latin1, LIMIT, String.format(SuspendConstants.MSG_TRIGGER_CHARSET_LOST, KEY, "ISO-8859-1"));
+    }
+
+    @Test
+    public void capturedJsonEqualsWhatTheEngineFormatterWrites() throws Exception {
+        PayloadMatrix.assumeUtf8Default();
+        MessageContext untouched = jsonStream("{\"name\":\"Jos\u00e9\",\"n\":1}".getBytes(StandardCharsets.UTF_8));
+        MessageContext replaced = replacedLeavingTheStream("{\"name\":\"old\"}".getBytes(StandardCharsets.UTF_8),
+                "<jsonObject><name>new</name></jsonObject>");
+        MessageContext primitive = jsonStream("\"Jos\u00e9\"".getBytes(StandardCharsets.UTF_8));
+        String[] written = {"{\"name\":\"Jos\u00e9\",\"n\":1}", "{\"name\":\"new\"}", "\"Jos\u00e9\""};
+        MessageContext[] contexts = {untouched, replaced, primitive};
+        for (int i = 0; i < contexts.length; i++) {
+            contentType(contexts[i], "application/json");
+            String captured = Trigger.from(contexts[i], KEY, LIMIT).payload();
+            String formatted = formatterWrites(contexts[i]);
+            assertEquals(written[i], formatted);
+            assertEquals("the capture is what the formatter writes", formatted, captured);
+        }
+    }
+
+    /**
+     * What the JSON formatter of the engine writes for the message, in UTF 8. It runs after the capture, as
+     * it can change the body it writes.
+     */
+    private static String formatterWrites(MessageContext context) throws Exception {
+        OMOutputFormat format = new OMOutputFormat();
+        format.setCharSetEncoding(StandardCharsets.UTF_8.name());
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        new JsonStreamFormatter().writeTo(axis2(context), format, out, true);
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    /**
+     * A JSON stream whose element is then replaced the way a script mediator does with setPayloadXML. The
+     * stream stays on the message.
+     */
+    private static MessageContext replacedLeavingTheStream(byte[] stream, String element) throws Exception {
+        MessageContext context = jsonStream(stream);
+        assertTrue(context.getEnvelope().getBody().getFirstElement() instanceof OMSourcedElementImpl);
+        new CallbackPayloadMatrixTest.ReplaceBodyLeaveStream(element).mediate(context);
+        assertTrue("the stream is still there", JsonUtil.hasAJsonPayload(axis2(context)));
+        assertFalse(context.getEnvelope().getBody().getFirstElement() instanceof OMSourcedElementImpl);
+        return context;
     }
 
     /**

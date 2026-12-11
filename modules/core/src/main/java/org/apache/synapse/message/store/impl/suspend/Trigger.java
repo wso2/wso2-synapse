@@ -19,6 +19,7 @@
 package org.apache.synapse.message.store.impl.suspend;
 
 import org.apache.axiom.om.OMElement;
+import org.apache.axiom.om.impl.llom.OMSourcedElementImpl;
 import org.apache.axis2.AxisFault;
 import org.apache.axis2.Constants;
 import org.apache.axis2.builder.BuilderUtil;
@@ -77,18 +78,20 @@ public final class Trigger {
 
     /**
      * Reads the callback as the engine would send it. The message type decides JSON or XML, as it picks the
-     * formatter, and the content type counts only when there is no message type. A JSON body is read from
-     * its JSON stream in the charset that the content type names, else in UTF 8. US ASCII counts as UTF 8.
+     * formatter, and the content type counts only when there is no message type. A JSON body is read from its
+     * JSON stream while the first element is the sourced element built from that stream, the choice the JSON
+     * formatter makes, in the charset that the content type names, else in UTF 8. US ASCII counts as UTF 8.
      * The charset that the transport recorded at arrival does not choose the charset, as a mediator that
      * writes a new stream leaves it as it was. When another charset is named and the stream is valid UTF 8
      * with text outside ASCII, the stream can be a mediator's UTF 8 text or text of the named charset, so it
-     * is refused. Read in another charset, the text must also pass the JSON check that the install makes.
-     * With the stream gone, the body is the XML form written as JSON. The engine builds the XML form of a
-     * JSON stream as UTF 8, so where that form is read under another charset and holds text outside ASCII, it
-     * is refused. A body that the engine keeps as bytes is refused in both families. The charset recorded at
-     * arrival is used only for one check: when it is not UTF 8, a payload that holds the replacement
-     * character is refused as lost, as a mediator read that text in the wrong charset before the store. The
-     * size limit counts the UTF 8 bytes of the payload as stored.
+     * is refused. Read in another charset, the text must also pass the JSON check that the install makes. In
+     * every other case the body is the XML form written as JSON, also when a mediator replaced the element
+     * and the old stream is still on the message. The engine builds the XML form of a JSON stream as UTF 8,
+     * so where that form is read under another charset and holds text outside ASCII, it is refused. A body
+     * that the engine keeps as bytes is refused in both families. The charset recorded at arrival is used
+     * only for one check: when it is not UTF 8, a payload that holds the replacement character is refused as
+     * lost, as a mediator read that text in the wrong charset before the store. The size limit counts the UTF
+     * 8 bytes of the payload as stored.
      */
     public static Trigger from(MessageContext triggering, String key, long limitBytes) throws SynapseException {
         org.apache.axis2.context.MessageContext axis2Context =
@@ -121,13 +124,18 @@ public final class Trigger {
             throw new SynapseException(String.format(SuspendConstants.MSG_TRIGGER_CONTENT_TYPE, key, type));
         }
 
+        // The JSON formatter of the engine writes the stream only while the first element is the sourced
+        // element built from it, and else writes the element. A mediator that puts a plain element in its
+        // place, for example a script with setPayloadXML, leaves the old stream on the message. The store
+        // makes the same choice as the formatter, so such a body is read from the element.
+        boolean stream = first instanceof OMSourcedElementImpl && JsonUtil.hasAJsonPayload(axis2Context);
         String payload;
         // The UTF 8 byte count of the payload when it is known with no extra pass, else -1.
         long payloadBytes = -1;
         String namedCharset = contentTypeProperty instanceof String
                 ? BuilderUtil.extractCharSetValue((String) contentTypeProperty) : null;
         if (json) {
-            if (JsonUtil.hasAJsonPayload(axis2Context)) {
+            if (stream) {
                 Charset charset = charset(namedCharset, key);
                 byte[] bytes = streamBytes(axis2Context, key);
                 if (bytes.length == 0) {
@@ -186,7 +194,7 @@ public final class Trigger {
             }
         } else {
             OMElement element = onlyElement(triggering, key);
-            if (JsonUtil.hasAJsonPayload(axis2Context)) {
+            if (stream) {
                 // The body is the XML form of a JSON stream, and the engine reads the stream as UTF 8 to build
                 // that form.
                 Charset charset = charset(namedCharset, key);

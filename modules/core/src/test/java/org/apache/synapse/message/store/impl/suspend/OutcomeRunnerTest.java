@@ -47,11 +47,10 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
-import java.io.BufferedReader;
 import java.io.File;
-import java.io.InputStreamReader;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -761,19 +760,27 @@ public class OutcomeRunnerTest {
     @Test
     public void jsonIsInstalledInUtf8WhateverTheDefaultCharset() throws Exception {
         String java = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
-        Process child = new ProcessBuilder(java, "-Dfile.encoding=ISO-8859-1", "-cp",
-                System.getProperty("java.class.path"), InstallInAnotherCharset.class.getName())
-                .redirectErrorStream(true).start();
-        List<String> lines = new ArrayList<>();
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(child.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                lines.add(line);
+        // The output goes to a file, so the wait has its timeout and the child is stopped if it hangs.
+        File output = File.createTempFile("install-charset", ".txt");
+        List<String> lines;
+        int exit;
+        try {
+            Process child = new ProcessBuilder(java, "-Dfile.encoding=ISO-8859-1", "-cp",
+                    System.getProperty("java.class.path"), InstallInAnotherCharset.class.getName())
+                    .redirectErrorStream(true).redirectOutput(output).start();
+            boolean ended;
+            try {
+                ended = child.waitFor(60, TimeUnit.SECONDS);
+            } finally {
+                child.destroyForcibly();
             }
+            assertTrue("the child JVM ends within 60 seconds", ended);
+            exit = child.exitValue();
+            lines = Files.readAllLines(output.toPath(), StandardCharsets.UTF_8);
+        } finally {
+            Files.deleteIfExists(output.toPath());
         }
-        assertTrue(child.waitFor(60, TimeUnit.SECONDS));
-        assertEquals(lines.toString(), 0, child.exitValue());
+        assertEquals(lines.toString(), 0, exit);
         String charset = valueOf(lines, InstallInAnotherCharset.CHARSET);
         assertNotNull(lines.toString(), charset);
         assertEquals("the default charset of the child JVM", "ISO-8859-1", charset);

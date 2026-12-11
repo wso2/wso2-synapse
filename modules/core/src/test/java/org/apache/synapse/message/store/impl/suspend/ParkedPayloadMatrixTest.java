@@ -43,6 +43,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 import static org.junit.Assert.assertTrue;
 
@@ -141,7 +142,17 @@ public class ParkedPayloadMatrixTest {
         MessageContext message = flow.message(PayloadMatrix.KEY);
         Map<String, String> callbackHeaders = new HashMap<>();
         callbackHeaders.put(PayloadMatrix.CALLBACK_HEADER, "c1");
+        if (callback == Callback.TEXT_XML) {
+            callbackHeaders.put("SOAPAction", PayloadMatrix.SOAP_ACTION);
+        }
         PayloadMatrix.arrive(PayloadMatrix.axis2(message), callback.header, callback.body(), callbackHeaders);
+        // The headers of the callback as it arrived, taken before the store runs, are the expected value of
+        // the replace mode.
+        Map<String, String> arrivedHeaders = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (Map.Entry<?, ?> header : ((Map<?, ?>) PayloadMatrix.axis2(message)
+                .getProperty(org.apache.axis2.context.MessageContext.TRANSPORT_HEADERS)).entrySet()) {
+            arrivedHeaders.put(String.valueOf(header.getKey()), String.valueOf(header.getValue()));
+        }
         Throwable refusal = null;
         try {
             Flow.storeMediator(SuspendConstants.ACTION_RESUME).mediate(message);
@@ -150,9 +161,17 @@ public class ParkedPayloadMatrixTest {
         }
         Expected expected = PayloadMatrix.expected(message, PayloadMatrix.KEY,
                 SuspendConstants.DEFAULT_MAX_TRIGGER_BYTES);
+        // An accepted callback resumes the flow once, a refused one resumes nothing.
+        int runs = refusal == null ? 1 : 0;
+        if (flow.resumed.size() != runs) {
+            REPORT.add(name, "ERROR", false, "the resumed flow ran " + flow.resumed.size() + " times",
+                    expected.describe(), "");
+            assertTrue(name + ": the resumed flow ran " + flow.resumed.size() + " times, expected " + runs, false);
+            return;
+        }
         Seen seen = flow.resumed.isEmpty() ? null : flow.resumed.get(0);
         Result result = PayloadMatrix.grade(expected, refusal, seen, headersMode, flow.atStore.get(0).headers,
-                Seen.of(message).headers);
+                arrivedHeaders);
         Seen atStore = flow.atStore.get(0);
         String extra = "at store: IS_SOURCE_AVAILABLE=" + atStore.sourceFlag + " IS_TARGET_AVAILABLE="
                 + atStore.targetFlag + (seen == null ? "" : ", resumed sent header " + seen.sentHeader);
@@ -175,13 +194,13 @@ public class ParkedPayloadMatrixTest {
             flow.request(request);
             if (before.nonBlocking()) {
                 if (backend.sent.size() != 1) {
-                    return "N/A, the call did not send the request";
+                    return "the call did not send the request";
                 }
                 backend.answer(backend.sent.get(0));
             }
         } catch (SynapseException e) {
             if (flow.atStore.isEmpty()) {
-                return "N/A, the engine failed before the store: " + e;
+                return "the engine failed before the store: " + e;
             }
             String withoutStore = failureWithoutStore(flow, parked, before);
             if (withoutStore != null && e.getMessage() != null && withoutStore.contains(e.getMessage())) {
@@ -190,7 +209,7 @@ public class ParkedPayloadMatrixTest {
             return "the store refused to park: " + e.getMessage() + ", with no store: " + withoutStore;
         }
         if (flow.store.entries.get(PayloadMatrix.KEY) == null) {
-            return flow.atStore.isEmpty() ? "N/A, the flow did not reach the store" : "the store did not park";
+            return flow.atStore.isEmpty() ? "the flow did not reach the store" : "the store did not park";
         }
         return null;
     }

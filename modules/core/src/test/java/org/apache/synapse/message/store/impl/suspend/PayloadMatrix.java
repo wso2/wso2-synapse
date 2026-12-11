@@ -20,6 +20,7 @@ package org.apache.synapse.message.store.impl.suspend;
 
 import org.apache.axiom.om.OMElement;
 import org.apache.axiom.om.OMOutputFormat;
+import org.apache.axiom.om.impl.llom.OMSourcedElementImpl;
 import org.apache.axiom.om.util.AXIOMUtil;
 import org.apache.axiom.soap.SOAP11Constants;
 import org.apache.axiom.soap.SOAPEnvelope;
@@ -104,6 +105,8 @@ final class PayloadMatrix {
     static final String ON_NOT_FOUND = "CallbackOrphanSeq";
     static final String PARKED_HEADER = "X-Parked";
     static final String CALLBACK_HEADER = "X-Callback";
+    // A SOAP client sends this header with text/xml, and the engine then builds the body as SOAP.
+    static final String SOAP_ACTION = "\"urn:callback\"";
 
     static final String NON_ASCII = "café € 😀";
     static final String FORM = "application/x-www-form-urlencoded";
@@ -226,11 +229,16 @@ final class PayloadMatrix {
 
     /**
      * Fills a message the way the pass through transport leaves it after the builder ran. With a Content-Type
-     * header, the content type is the header and the charset is the one it names, else UTF 8. The message
-     * type is the media type of the header, but a form post takes application/xml. With no Content-Type, a
-     * POST takes the content type application/octet-stream and a GET or a DELETE takes
+     * header, the content type is the header and the charset is the one it names, else UTF 8. Before the
+     * build the message type is the media type of the header, but a form post takes application/xml. With no
+     * Content-Type, a POST takes the content type application/octet-stream and a GET or a DELETE takes
      * application/x-www-form-urlencoded with no body, and both take the message type application/xml. The
-     * body is built by the builder the engine uses for the content type.
+     * build of a POST then sets the message type to the media type of the content type, as the engine does
+     * when it picks the builder for that type: a form post and a POST with no Content-Type change their
+     * message type there. A GET or a DELETE is not built again. The body is built by the builder the engine
+     * uses for the content type. A text/xml POST with no SOAPAction header is built as plain XML, so the
+     * whole envelope that was sent is the body element. A type the node has no builder for, for example
+     * application/problem+json, is built here as JSON, as on a node that has a builder for it.
      */
     static void arrive(org.apache.axis2.context.MessageContext axis2, String method, String header, byte[] body,
                        Map<String, String> extraHeaders) throws Exception {
@@ -270,7 +278,8 @@ final class PayloadMatrix {
         }
         InputStream in = new ByteArrayInputStream(body);
         OMElement element;
-        if ("text/xml".equals(media) || "application/soap+xml".equals(media)) {
+        boolean soapAction = headers.containsKey("SOAPAction");
+        if ("application/soap+xml".equals(media) || ("text/xml".equals(media) && soapAction)) {
             element = new SOAPBuilder().processDocument(in, contentType, axis2);
         } else if (familyOfType(media) == Family.XML) {
             element = new ApplicationXMLBuilder().processDocument(in, contentType, axis2);
@@ -285,6 +294,7 @@ final class PayloadMatrix {
         }
         axis2.setEnvelope(element instanceof SOAPEnvelope ? (SOAPEnvelope) element
                 : TransportUtils.createSOAPEnvelope(element));
+        axis2.setProperty(Constants.Configuration.MESSAGE_TYPE, contentType.split(";")[0].trim());
     }
 
     /**
@@ -612,6 +622,8 @@ final class PayloadMatrix {
         boolean jsonStream;
         String sent;
         String sentHeader;
+        // The formatter threw, sent then holds the failure.
+        boolean sendFailed;
         Map<String, String> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         Object sourceFlag;
         Object targetFlag;
@@ -655,6 +667,7 @@ final class PayloadMatrix {
             String[] sent = engineSend(axis2);
             seen.sentHeader = sent[0];
             seen.sent = sent[1];
+            seen.sendFailed = sent[2] != null;
             return seen;
         }
 
@@ -676,6 +689,7 @@ final class PayloadMatrix {
      * What the engine would send for a message: the formatter picked by the message type writes the bytes
      * with the charset of the transport, and the Content-Type header is the content type of the message
      * with that charset added when it has none. The text is the bytes read with the charset of the header.
+     * The third value is the failure of the formatter, null when it wrote the message.
      */
     static String[] engineSend(org.apache.axis2.context.MessageContext axis2) {
         Object messageType = axis2.getProperty(Constants.Configuration.MESSAGE_TYPE);
@@ -692,7 +706,7 @@ final class PayloadMatrix {
                         : new SOAPMessageFormatter();
                 break;
             default:
-                return new String[]{null, "(no formatter for message type " + messageType + ")"};
+                return new String[]{null, "(no formatter for message type " + messageType + ")", null};
         }
         OMOutputFormat format = new OMOutputFormat();
         format.setCharSetEncoding(TransportUtils.getCharSetEncoding(axis2));
@@ -712,15 +726,15 @@ final class PayloadMatrix {
         Object preserve = axis2.getProperty(JsonUtil.PRESERVE_JSON_STREAM);
         try {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
-            if (formatter instanceof JsonStreamFormatter && !JsonUtil.hasAJsonPayload(axis2)) {
+            if (formatter instanceof JsonStreamFormatter && !streamIsWritten(axis2)) {
                 formatter.writeTo(copyOfXmlBody(axis2), format, out, true);
             } else {
                 formatter.writeTo(axis2, format, out, true);
             }
             String charset = charsetOf(header);
-            return new String[]{header, new String(out.toByteArray(), charset == null ? "UTF-8" : charset)};
+            return new String[]{header, new String(out.toByteArray(), charset == null ? "UTF-8" : charset), null};
         } catch (Exception e) {
-            return new String[]{header, "(send failed: " + e.getMessage() + ")"};
+            return new String[]{header, "(send failed: " + e.getMessage() + ")", String.valueOf(e)};
         } finally {
             if (preserve == null) {
                 axis2.removeProperty(JsonUtil.PRESERVE_JSON_STREAM);
@@ -728,6 +742,15 @@ final class PayloadMatrix {
                 axis2.setProperty(JsonUtil.PRESERVE_JSON_STREAM, preserve);
             }
         }
+    }
+
+    /**
+     * The JSON stream counts only while the first element of the body is still the sourced element built
+     * from it. That is the choice the JSON formatter of the engine makes, and else it writes the element.
+     */
+    static boolean streamIsWritten(org.apache.axis2.context.MessageContext axis2) {
+        return JsonUtil.hasAJsonPayload(axis2)
+                && axis2.getEnvelope().getBody().getFirstElement() instanceof OMSourcedElementImpl;
     }
 
     /**
@@ -806,22 +829,22 @@ final class PayloadMatrix {
     /**
      * The expected outcome for the callback message as it stands at the store. The message type decides the
      * family, the content type only when there is no message type. A body that is the binary wrapper of the
-     * engine is refused in both families, the reason names the content type, or application/octet-stream
-     * when a mediator set a JSON or XML content type after the body was kept as bytes. A JSON stream is read
-     * with the charset that the content type names, else as UTF 8, and US ASCII counts as UTF 8. Where
-     * another charset is named and the bytes are well formed UTF 8 with a byte outside ASCII, the store can
-     * not tell the text and refuses with "reads as UTF 8". Read in another charset, the text must pass the
-     * JSON check of the install, else it is not valid in that charset. With the stream gone, a JSON body is
-     * the XML form written as JSON. The engine builds the XML form of a JSON stream as UTF 8, so where
-     * another charset is named, a form with a replacement character has lost the text, a form with other
-     * text outside ASCII reads as UTF 8, and a form that is only ASCII passes. In the XML family with the
-     * JSON stream still there, under UTF 8 or no charset, bytes that are not well formed UTF 8 are not valid
-     * in UTF 8. Under another charset, bytes outside ASCII read as UTF 8 when they are well formed UTF 8,
-     * else the text is lost. After that, in every family, when the charset that the transport recorded at
-     * arrival is neither UTF 8 nor US ASCII and the payload holds a replacement character, the text is lost
-     * and the reason names that charset. The record is used for nothing else. A body is empty only when it
-     * has no content, and more than one body element is refused in both families. The size counts the
-     * payload as stored, in UTF 8.
+     * engine is refused in both families, the reason names the content type, or application/octet-stream when
+     * a mediator set a JSON or XML content type after the body was kept as bytes. A JSON stream counts only
+     * while the first element of the body is the sourced element built from it, and it is read with the
+     * charset that the content type names, else as UTF 8, and US ASCII counts as UTF 8. Where another charset
+     * is named and the bytes are well formed UTF 8 with a byte outside ASCII, the store can not tell the text
+     * and refuses with "reads as UTF 8". Read in another charset, the text must pass the JSON check of the
+     * install, else it is not valid in that charset. With no such stream, a JSON body is the XML form written
+     * as JSON. The engine builds the XML form of a JSON stream as UTF 8, so where another charset is named, a
+     * form with a replacement character has lost the text, a form with other text outside ASCII reads as UTF
+     * 8, and a form that is only ASCII passes. In the XML family with such a stream, under UTF 8 or no
+     * charset, bytes that are not well formed UTF 8 are not valid in UTF 8. Under another charset,
+     * bytes outside ASCII read as UTF 8 when they are well formed UTF 8, else the text is lost. After that,
+     * in every family, when the charset that the transport recorded at arrival is neither UTF 8 nor US ASCII
+     * and the payload holds a replacement character, the text is lost and the reason names that charset. The
+     * record is used for nothing else. A body is empty only when it has no content, and more than one body
+     * element is refused in both families. The size counts the payload as stored, in UTF 8.
      */
     static Expected expected(MessageContext callback, String key, long limit) throws Exception {
         org.apache.axis2.context.MessageContext axis2 = axis2(callback);
@@ -860,7 +883,7 @@ final class PayloadMatrix {
             }
         }
         boolean utf8 = StandardCharsets.UTF_8.equals(charset) || StandardCharsets.US_ASCII.equals(charset);
-        boolean stream = JsonUtil.hasAJsonPayload(axis2);
+        boolean stream = streamIsWritten(axis2);
         String text;
         if (family == Family.JSON && stream) {
             byte[] bytes = JsonUtil.jsonPayloadToByteArray(axis2);
@@ -1034,7 +1057,9 @@ final class PayloadMatrix {
                     "a refusal of this callback is expected");
         }
         String payloadProblem = null;
-        if (expected.family == Family.JSON) {
+        if (seen.sendFailed) {
+            payloadProblem = "the formatter failed: " + seen.sent;
+        } else if (expected.family == Family.JSON) {
             if (!expected.text.equals(seen.sent)) {
                 payloadProblem = "sent " + abbreviate(seen.sent) + " expected " + abbreviate(expected.text);
             }
