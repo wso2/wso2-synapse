@@ -33,12 +33,21 @@ public class Constants {
     static final String TYPE_ENDPOINT = "endpoint";
     static final String TYPE_LOCAL_ENTRY = "localEntry";
     static final String TYPE_TEMPLATE = "template";
+    // root element of a data service configuration (.dbs)
+    static final String TYPE_DATA_SERVICE = "data";
+    static final String TYPE_DATASOURCE = "datasource";
+
+    //data service deployer registered by the runtime in the axis2 deployment engine
+    static final String DATA_SERVICE_DEPLOYER_DIRECTORY = "dataservices";
+    static final String DATA_SERVICE_DEPLOYER_EXTENSION = "dbs";
 
     //artifact key word constants
     static final String API_CONTEXT = "context";
     static final String NAME_ATTRIBUTE = "name";
     static final String ARTIFACT_TRANSPORTS_ATTRIBUTE = "transports";
     static final String ARTIFACT_KEY_ATTRIBUTE = "key";
+    // datasource artifacts carry their name in a child element instead of an attribute
+    static final String DATASOURCE_NAME_ELEMENT = "name";
     static final String ARTIFACT = "artifact";
     static final String TEST_ARTIFACT = "test-artifact";
     static final String SUPPORTIVE_ARTIFACTS = "supportive-artifacts";
@@ -93,6 +102,22 @@ public class Constants {
 
     //mock service key word constants
     static final String MOCK_SERVICES = "mock-services";
+
+    //data service mock key word constants
+    static final String MOCK_SERVICE_TYPE = "type";
+    static final String MOCK_SERVICE_TYPE_DATA_SERVICE = "dataservice";
+    static final String MOCK_DATA_SERVICE_OPERATIONS = "operations";
+    static final String MOCK_DATA_SERVICE_OPERATION = "operation";
+    static final String MOCK_DATA_SERVICE_OPERATION_NAME = "name";
+    static final String MOCK_DATA_SERVICE_RESOURCE_METHOD = "method";
+    static final String MOCK_DATA_SERVICE_RESOURCE_PATH = "path";
+    static final String MOCK_DATA_SERVICE_REQUEST = "request";
+    static final String MOCK_DATA_SERVICE_PARAMS = "params";
+    static final String MOCK_DATA_SERVICE_PARAM = "param";
+    static final String MOCK_DATA_SERVICE_PARAM_ITEM = "item";
+    static final String MOCK_DATA_SERVICE_PAYLOAD = "payload";
+    static final String MOCK_DATA_SERVICE_ERROR = "error";
+    static final String MOCK_DATA_SERVICE_RESPONSE = "response";
     static final String SERVICE_NAME = "service-name";
     static final String SERVICE_HOST = "localhost";
     static final String SERVICE_PORT = "port";

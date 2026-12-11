@@ -85,6 +85,35 @@ public class UnitTestMockRegistry extends AbstractRegistry {
     }
 
     /**
+     * Add a resource with the given content under a registry key such as gov:/path/to/resource.
+     *
+     * @param registryKey registry key with a local, conf, gov or resources prefix
+     * @param content     resource content
+     * @param mediaType   media type of the content
+     * @return absolute registry path the resource is stored under, to be used with {@link #removeResource(String)}
+     */
+    public String addResourceByKey(String registryKey, String content, String mediaType) {
+        String resourcePath = getAbsolutePathToRegistry(registryKey);
+        if (resourcePath == null || resourcePath.equals(registryKey)) {
+            throw new IllegalArgumentException("Invalid registry key: " + registryKey);
+        }
+        RegistryResource resource = new RegistryResource();
+        resource.setArtifact(content);
+        resource.setMediaType(mediaType);
+        testMockRegistry.put(resourcePath, resource);
+        return resourcePath;
+    }
+
+    /**
+     * Remove a registry resource.
+     *
+     * @param resourcePath absolute registry path of the resource
+     */
+    public void removeResource(String resourcePath) {
+        testMockRegistry.remove(resourcePath);
+    }
+
+    /**
      * Clear registry resource map.
      */
     public void clearResources() {

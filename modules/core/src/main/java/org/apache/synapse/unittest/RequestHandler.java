@@ -24,6 +24,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.apache.synapse.config.SynapseConfiguration;
+import org.apache.synapse.unittest.testcase.data.classes.MockDataService;
 import org.apache.synapse.unittest.testcase.data.classes.RegistryResource;
 import org.apache.synapse.unittest.testcase.data.classes.SynapseTestCase;
 import org.apache.synapse.unittest.testcase.data.classes.TestCaseAssertionSummary;
@@ -137,6 +138,8 @@ public class RequestHandler implements Runnable {
             ArtifactData readArtifactData = synapseTestcaseDataReader.readAndStoreArtifactData();
             TestCaseData readTestCaseData = synapseTestcaseDataReader.readAndStoreTestCaseData();
             MockServiceData readMockServiceData = synapseTestcaseDataReader.readAndStoreMockServiceData();
+            Map<String, MockDataService> readMockDataServices =
+                    synapseTestcaseDataReader.readAndStoreMockDataServiceData();
 
             //configure connector resources if exists
             if (!readArtifactData.getConnectorResources().isEmpty()) {
@@ -164,6 +167,7 @@ public class RequestHandler implements Runnable {
             SynapseTestCase synapseTestCases = new SynapseTestCase();
             synapseTestCases.setArtifacts(readArtifactData);
             synapseTestCases.setTestCases(readTestCaseData);
+            synapseTestCases.setMockDataServices(readMockDataServices);
 
             return synapseTestCases;
 
@@ -183,23 +187,31 @@ public class RequestHandler implements Runnable {
     private void runTestingAgent(SynapseTestCase synapseTestCase) {
 
         TestingAgent agent = new TestingAgent();
-        Map.Entry<Boolean, TestSuiteSummary> supportiveArtifactDeployment = new AbstractMap.SimpleEntry<>(false, null);
-        Map.Entry<Boolean, TestSuiteSummary> testArtifactDeployment = new AbstractMap.SimpleEntry<>(false, null);
+        Map.Entry<Boolean, TestSuiteSummary> supportiveArtifactDeployment = new AbstractMap.SimpleEntry<>(
+            false, null);
+        Map.Entry<Boolean, TestSuiteSummary> testArtifactDeployment = new AbstractMap.SimpleEntry<>(
+            false, null);
+        boolean testArtifactDeploymentStarted = false;
+
+        agent.warnUnusedDataServiceMocks(synapseTestCase);
 
         //get results of supportive-artifact deployment if exists
         if (synapseTestCase.getArtifacts().getSupportiveArtifactCount() > 0) {
             log.info("Supportive artifacts deployment started");
-            supportiveArtifactDeployment = agent.processSupportiveArtifacts(synapseTestCase, testSuiteSummary);
+            supportiveArtifactDeployment = agent.processSupportiveArtifacts(synapseTestCase,
+                testSuiteSummary);
         }
 
         //check supportive-artifact deployment is success or not
-        if (supportiveArtifactDeployment.getKey() || synapseTestCase.getArtifacts().getSupportiveArtifactCount() == 0) {
+        if (supportiveArtifactDeployment.getKey()
+            || synapseTestCase.getArtifacts().getSupportiveArtifactCount() == 0) {
             log.info("Main test artifact deployment started");
             testSuiteSummary.setDeploymentStatus(Constants.PASSED_KEY);
+            testArtifactDeploymentStarted = true;
             testArtifactDeployment = agent.processTestArtifact(synapseTestCase, testSuiteSummary);
 
         } else if (!supportiveArtifactDeployment.getKey() &&
-                supportiveArtifactDeployment.getValue().getDeploymentException() != null) {
+            supportiveArtifactDeployment.getValue().getDeploymentException() != null) {
             testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
 
         } else {
@@ -213,14 +225,15 @@ public class RequestHandler implements Runnable {
             log.info("Synapse testing agent ready to mediate test cases through deployments");
             //performs test cases through the deployed synapse configuration
             agent.processTestCases(synapseTestCase, testSuiteSummary);
-            
+
             //generate mediator coverage report
             log.info("Generating mediator coverage report");
             agent.generateCoverageReport(testSuiteSummary);
 
         } else if (testArtifactDeployment.getValue() != null) {
             testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
-        } else {
+        } else if (testArtifactDeploymentStarted) {
+            // when the supportive artifacts fail, the test artifact is not deployed and keeps their description
             testSuiteSummary.setDeploymentStatus(Constants.FAILED_KEY);
             testSuiteSummary.setDescription("test artifact deployment failed");
         }
@@ -229,8 +242,8 @@ public class RequestHandler implements Runnable {
         agent.artifactUndeployer();
         ConfigModifier.unitTestMockEndpointMap.clear();
         UnitTestingExecutor.getExecuteInstance().getSynapseConfiguration().
-                setProperty(Constants.IS_RUNNING_AS_UNIT_TEST, "false");
-        
+            setProperty(Constants.IS_RUNNING_AS_UNIT_TEST, "false");
+
         //clear coverage tracker
         MediatorRegistry.getInstance().clear();
     }
