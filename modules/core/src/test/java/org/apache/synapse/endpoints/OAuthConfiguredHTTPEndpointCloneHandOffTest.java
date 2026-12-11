@@ -30,6 +30,7 @@ import org.apache.axis2.engine.AxisConfiguration;
 import org.apache.synapse.MessageContext;
 import org.apache.synapse.SynapseConstants;
 import org.apache.synapse.SynapseException;
+import org.apache.synapse.commons.CorrelationConstants;
 import org.apache.synapse.config.SynapseConfiguration;
 import org.apache.synapse.core.axis2.AsyncCallback;
 import org.apache.synapse.core.axis2.Axis2MessageContext;
@@ -54,6 +55,7 @@ import java.util.List;
 public class OAuthConfiguredHTTPEndpointCloneHandOffTest {
 
     private static final String BACKEND_URL = "http://api.example.com/backend";
+    private static final String CORRELATION_ID = "test-correlation-id";
 
     /**
      * A sent request hands its clone to the callback of the send and leaves nothing on the message or in the cache.
@@ -177,6 +179,55 @@ public class OAuthConfiguredHTTPEndpointCloneHandOffTest {
     }
 
     /**
+     * By default the retry clone gets a child correlation ID (the request's ID followed by '_' and a UUID).
+     */
+    @Test
+    public void testRetryCloneGetsChildCorrelationIdByDefault() throws Exception {
+
+        Axis2SynapseEnvironment environment = getMockedSynapseEnvironment();
+        List<AsyncCallback> callbacks = registerCallbacksOnSend(environment);
+        OAuthConfiguredHTTPEndpoint endpoint = createEndpoint(Mockito.mock(OAuthHandler.class), environment);
+        MessageContext synCtx = createMessageContext(environment);
+        setCorrelationId(synCtx, CORRELATION_ID);
+
+        endpoint.send(synCtx);
+
+        Assert.assertEquals("One callback should be registered", 1, callbacks.size());
+        String cloneCorrelationId = getCorrelationId(callbacks.get(0).getOauthCachedMessageContext());
+        Assert.assertNotNull("The clone should have a correlation ID", cloneCorrelationId);
+        Assert.assertTrue("The clone should get a child correlation ID by default",
+                cloneCorrelationId.startsWith(CORRELATION_ID + "_"));
+        Assert.assertEquals("The request's correlation ID should not change", CORRELATION_ID,
+                getCorrelationId(synCtx));
+        assertNothingLeftBehind(synCtx);
+    }
+
+    /**
+     * With the preserve correlation ID property set, the retry clone keeps the request's correlation ID, so the
+     * response of a retry after a token refresh reports the same ID as the request.
+     */
+    @Test
+    public void testRetryCloneKeepsCorrelationIdWhenPreserveEnabled() throws Exception {
+
+        Axis2SynapseEnvironment environment = getMockedSynapseEnvironment();
+        environment.getSynapseConfiguration().getProperties()
+                .setProperty(AuthConstants.OAUTH_RETRY_PRESERVE_CORRELATION_ID, "true");
+        List<AsyncCallback> callbacks = registerCallbacksOnSend(environment);
+        OAuthConfiguredHTTPEndpoint endpoint = createEndpoint(Mockito.mock(OAuthHandler.class), environment);
+        MessageContext synCtx = createMessageContext(environment);
+        setCorrelationId(synCtx, CORRELATION_ID);
+
+        endpoint.send(synCtx);
+
+        Assert.assertEquals("One callback should be registered", 1, callbacks.size());
+        MessageContext clone = callbacks.get(0).getOauthCachedMessageContext();
+        Assert.assertNotNull("The callback should hold the clone for a token refresh retry", clone);
+        Assert.assertEquals("The clone should keep the request's correlation ID", CORRELATION_ID,
+                getCorrelationId(clone));
+        assertNothingLeftBehind(synCtx);
+    }
+
+    /**
      * When the access token cannot be obtained the request is not sent and nothing is left behind.
      */
     @Test
@@ -194,6 +245,19 @@ public class OAuthConfiguredHTTPEndpointCloneHandOffTest {
         Assert.assertEquals("Auth failure should be reported with ENDPOINT_AUTH_FAILURE",
                 SynapseConstants.ENDPOINT_AUTH_FAILURE, synCtx.getProperty(SynapseConstants.ERROR_CODE));
         assertNothingLeftBehind(synCtx);
+    }
+
+    private void setCorrelationId(MessageContext synCtx, String correlationId) {
+
+        ((Axis2MessageContext) synCtx).getAxis2MessageContext()
+                .setProperty(CorrelationConstants.CORRELATION_ID, correlationId);
+    }
+
+    private String getCorrelationId(MessageContext synCtx) {
+
+        Object correlationId = ((Axis2MessageContext) synCtx).getAxis2MessageContext()
+                .getProperty(CorrelationConstants.CORRELATION_ID);
+        return correlationId == null ? null : correlationId.toString();
     }
 
     private void assertNothingLeftBehind(MessageContext synCtx) {
