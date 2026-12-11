@@ -129,6 +129,7 @@ final class DataServiceMockRewriter {
     private static final QName USE_CONFIG_ATTR = new QName("useConfig");
     private static final QName TYPE_ATTR = new QName("type");
     private static final QName QUERY_PARAM_ATTR = new QName("query-param");
+    private static final QName COLUMN_ATTR = new QName("column");
     private static final QName ORDINAL_ATTR = new QName("ordinal");
     private static final QName PARAM_TYPE_ATTR = new QName("paramType");
     private static final String ARRAY_PARAM_TYPE = "ARRAY";
@@ -391,8 +392,8 @@ final class DataServiceMockRewriter {
         }
 
         // request param name -> mock query param name, rewiring the request to the renamed params.
-        // In a with-param, 'name' is the param of the called query and 'query-param' is the request param
-        // supplying its value
+        // In a with-param, 'name' is the param of the called query and 'column' or 'query-param' is the request
+        // param supplying its value. As in the engine, 'column' is used when both are given
         Map<String, String> operationParams = new LinkedHashMap<>();
         List<OMElement> withParams = children(callQuery, WITH_PARAM);
         if (withParams.isEmpty()) {
@@ -411,7 +412,10 @@ final class DataServiceMockRewriter {
                 if (renamed == null) {
                     continue;
                 }
-                String operationParam = trim(withParam.getAttributeValue(QUERY_PARAM_ATTR));
+                String operationParam = trim(withParam.getAttributeValue(COLUMN_ATTR));
+                if (operationParam == null) {
+                    operationParam = trim(withParam.getAttributeValue(QUERY_PARAM_ATTR));
+                }
                 withParam.addAttribute(NAME_ATTR.getLocalPart(), renamed, null);
                 operationParams.put(operationParam != null ? operationParam : name, renamed);
             }
