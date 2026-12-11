@@ -215,6 +215,8 @@ public final class SuspendConstants {
             "Callback trigger for key [%s] refused, the content type names charset [%s] but the body reads as UTF-8";
     public static final String MSG_TRIGGER_TOO_LARGE =
             "Callback trigger for key [%s] refused, %d bytes exceed the limit of %d bytes";
+    public static final String MSG_TRIGGER_SOAP_FAULT =
+            "Callback trigger for key [%s] refused, the body is a SOAP fault";
     public static final String LOG_SHUTDOWN_DRAIN_STARTED =
             "Starting to drain suspended flows before shutdown, bound %d ms";
     public static final String LOG_SHUTDOWN_DRAIN_COMPLETE =

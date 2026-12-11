@@ -18,8 +18,13 @@
 
 package org.apache.synapse.message.store.impl.suspend;
 
+import org.apache.axiom.om.OMAttribute;
+import org.apache.axiom.om.OMContainer;
 import org.apache.axiom.om.OMElement;
+import org.apache.axiom.om.OMNamespace;
 import org.apache.axiom.om.impl.llom.OMSourcedElementImpl;
+import org.apache.axiom.soap.SOAP11Constants;
+import org.apache.axiom.soap.SOAP12Constants;
 import org.apache.axis2.AxisFault;
 import org.apache.axis2.Constants;
 import org.apache.axis2.builder.BuilderUtil;
@@ -39,9 +44,12 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 public final class Trigger {
@@ -88,10 +96,11 @@ public final class Trigger {
      * every other case the body is the XML form written as JSON, also when a mediator replaced the element
      * and the old stream is still on the message. The engine builds the XML form of a JSON stream as UTF 8,
      * so where that form is read under another charset and holds text outside ASCII, it is refused. A body
-     * that the engine keeps as bytes is refused in both families. The charset recorded at arrival is used
-     * only for one check: when it is not UTF 8, a payload that holds the replacement character is refused as
-     * lost, as a mediator read that text in the wrong charset before the store. The size limit counts the UTF
-     * 8 bytes of the payload as stored.
+     * that the engine keeps as bytes, and a body that is a SOAP fault, are refused in both families. An XML
+     * body is read with the namespaces in scope on it. The charset recorded at arrival is used only for one
+     * check: when it is not UTF 8, a payload that holds the replacement character is refused as lost, as a
+     * mediator read that text in the wrong charset before the store. The size limit counts the UTF 8 bytes of
+     * the payload as stored.
      */
     public static Trigger from(MessageContext triggering, String key, long limitBytes) throws SynapseException {
         org.apache.axis2.context.MessageContext axis2Context =
@@ -122,6 +131,12 @@ public final class Trigger {
                 type = PassThroughConstants.DEFAULT_CONTENT_TYPE;
             }
             throw new SynapseException(String.format(SuspendConstants.MSG_TRIGGER_CONTENT_TYPE, key, type));
+        }
+        // A SOAP fault is refused in both families. An element named Fault in another namespace, or a fault
+        // inside another body element, is a normal payload.
+        if (first != null && "Fault".equals(first.getLocalName()) && first.getNamespace() != null
+                && isSoapEnvelope(first.getNamespace().getNamespaceURI())) {
+            throw new SynapseException(String.format(SuspendConstants.MSG_TRIGGER_SOAP_FAULT, key));
         }
 
         // The JSON formatter of the engine writes the stream only while the first element is the sourced
@@ -212,7 +227,7 @@ public final class Trigger {
                 }
             }
             try {
-                payload = element.toString();
+                payload = withNamespacesInScope(element);
             } catch (Exception e) {
                 throw new SynapseException(String.format(SuspendConstants.MSG_TRIGGER_READ_FAILED, key,
                         e.getMessage()), e);
@@ -268,6 +283,68 @@ public final class Trigger {
             throw new SynapseException(String.format(SuspendConstants.MSG_TRIGGER_MULTIPLE_ELEMENTS, key));
         }
         return element;
+    }
+
+    /**
+     * The element as text, with every namespace that is in scope on it in the callback declared on it, so a
+     * prefix that is used only in a text or an attribute value still resolves after the resume. A prefix that
+     * the element declares, or uses in its own name or in the name of an attribute, keeps its binding, and a
+     * nearer ancestor wins over a farther one. The binding of the SOAP envelope namespace is not copied, an
+     * element that uses it in its own name declares it anyway. The default namespace of an ancestor is copied
+     * only to an element whose name has a prefix, as an element with no prefix takes the default namespace of
+     * its own name. When nothing is missing, the text is the element as it is.
+     */
+    private static String withNamespacesInScope(OMElement element) {
+        Map<String, String> inherited = new LinkedHashMap<>();
+        Set<String> seen = new HashSet<>();
+        for (OMContainer parent = element.getParent(); parent instanceof OMElement;
+             parent = ((OMElement) parent).getParent()) {
+            Iterator<?> declared = ((OMElement) parent).getAllDeclaredNamespaces();
+            while (declared.hasNext()) {
+                OMNamespace namespace = (OMNamespace) declared.next();
+                String prefix = prefixOf(namespace);
+                String uri = namespace.getNamespaceURI() == null ? "" : namespace.getNamespaceURI();
+                if (seen.add(prefix) && !uri.isEmpty() && !isSoapEnvelope(uri)) {
+                    inherited.put(prefix, uri);
+                }
+            }
+        }
+        if (inherited.isEmpty()) {
+            return element.toString();
+        }
+        Iterator<?> declared = element.getAllDeclaredNamespaces();
+        while (declared.hasNext()) {
+            inherited.remove(prefixOf((OMNamespace) declared.next()));
+        }
+        inherited.remove(prefixOf(element.getNamespace()));
+        Iterator<?> attributes = element.getAllAttributes();
+        while (attributes.hasNext()) {
+            OMNamespace namespace = ((OMAttribute) attributes.next()).getNamespace();
+            if (namespace != null && !prefixOf(namespace).isEmpty()) {
+                inherited.remove(prefixOf(namespace));
+            }
+        }
+        if (inherited.isEmpty()) {
+            return element.toString();
+        }
+        OMElement copy = element.cloneOMElement();
+        for (Map.Entry<String, String> namespace : inherited.entrySet()) {
+            if (namespace.getKey().isEmpty()) {
+                copy.declareDefaultNamespace(namespace.getValue());
+            } else {
+                copy.declareNamespace(namespace.getValue(), namespace.getKey());
+            }
+        }
+        return copy.toString();
+    }
+
+    private static boolean isSoapEnvelope(String uri) {
+        return SOAP11Constants.SOAP_ENVELOPE_NAMESPACE_URI.equals(uri)
+                || SOAP12Constants.SOAP_ENVELOPE_NAMESPACE_URI.equals(uri);
+    }
+
+    private static String prefixOf(OMNamespace namespace) {
+        return namespace == null || namespace.getPrefix() == null ? "" : namespace.getPrefix();
     }
 
     private static byte[] streamBytes(org.apache.axis2.context.MessageContext axis2Context, String key) {

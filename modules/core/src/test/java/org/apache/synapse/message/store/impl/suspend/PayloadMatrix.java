@@ -19,6 +19,7 @@
 package org.apache.synapse.message.store.impl.suspend;
 
 import org.apache.axiom.om.OMElement;
+import org.apache.axiom.om.OMNamespace;
 import org.apache.axiom.om.OMOutputFormat;
 import org.apache.axiom.om.impl.llom.OMSourcedElementImpl;
 import org.apache.axiom.om.util.AXIOMUtil;
@@ -58,6 +59,7 @@ import org.apache.synapse.mediators.TestUtils;
 import org.apache.synapse.mediators.base.SequenceMediator;
 import org.apache.synapse.mediators.builtin.CallMediator;
 import org.apache.synapse.mediators.store.MessageStoreMediator;
+import org.apache.synapse.transport.nhttp.NhttpConstants;
 import org.apache.synapse.transport.passthru.PassThroughConstants;
 import org.apache.synapse.transport.passthru.util.BinaryRelayBuilder;
 import org.apache.synapse.transport.passthru.util.RelayConstants;
@@ -79,6 +81,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -625,6 +628,8 @@ final class PayloadMatrix {
         // The formatter threw, sent then holds the failure.
         boolean sendFailed;
         Map<String, String> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        // The second and later values of repeated headers, as the transport keeps them, null with no such map.
+        Map<String, List<String>> excessHeaders;
         Object sourceFlag;
         Object targetFlag;
 
@@ -662,6 +667,17 @@ final class PayloadMatrix {
             if (headers instanceof Map) {
                 for (Map.Entry<?, ?> header : ((Map<?, ?>) headers).entrySet()) {
                     seen.headers.put(String.valueOf(header.getKey()), String.valueOf(header.getValue()));
+                }
+            }
+            Object excess = axis2.getProperty(NhttpConstants.EXCESS_TRANSPORT_HEADERS);
+            if (excess instanceof Map) {
+                seen.excessHeaders = new TreeMap<>();
+                for (Map.Entry<?, ?> header : ((Map<?, ?>) excess).entrySet()) {
+                    List<String> values = new ArrayList<>();
+                    for (Object value : (Collection<?>) header.getValue()) {
+                        values.add(String.valueOf(value));
+                    }
+                    seen.excessHeaders.put(String.valueOf(header.getKey()), values);
                 }
             }
             String[] sent = engineSend(axis2);
@@ -830,7 +846,8 @@ final class PayloadMatrix {
      * The expected outcome for the callback message as it stands at the store. The message type decides the
      * family, the content type only when there is no message type. A body that is the binary wrapper of the
      * engine is refused in both families, the reason names the content type, or application/octet-stream when
-     * a mediator set a JSON or XML content type after the body was kept as bytes. A JSON stream counts only
+     * a mediator set a JSON or XML content type after the body was kept as bytes. A body element named Fault
+     * in the SOAP 1.1 or 1.2 envelope namespace is refused in both families. A JSON stream counts only
      * while the first element of the body is the sourced element built from it, and it is read with the
      * charset that the content type names, else as UTF 8, and US ASCII counts as UTF 8. Where another charset
      * is named and the bytes are well formed UTF 8 with a byte outside ASCII, the store can not tell the text
@@ -872,6 +889,12 @@ final class PayloadMatrix {
             Family typeFamily = familyOfType(type);
             return Expected.refused(String.format(SuspendConstants.MSG_TRIGGER_CONTENT_TYPE, key, type == null
                     ? "none" : typeFamily == Family.JSON || typeFamily == Family.XML ? OCTET_STREAM : type));
+        }
+        OMNamespace firstNamespace = elements.isEmpty() ? null : elements.get(0).getNamespace();
+        if (firstNamespace != null && "Fault".equals(elements.get(0).getLocalName())
+                && (SOAP11Constants.SOAP_ENVELOPE_NAMESPACE_URI.equals(firstNamespace.getNamespaceURI())
+                || SOAP12_NS.equals(firstNamespace.getNamespaceURI()))) {
+            return Expected.refused(String.format(SuspendConstants.MSG_TRIGGER_SOAP_FAULT, key));
         }
         String named = charsetOf(contentType);
         Charset charset = StandardCharsets.UTF_8;

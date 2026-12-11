@@ -21,6 +21,9 @@ package org.apache.synapse.message.store.impl.suspend;
 import org.apache.axiom.om.OMElement;
 import org.apache.axiom.om.OMOutputFormat;
 import org.apache.axiom.om.impl.llom.OMSourcedElementImpl;
+import org.apache.axiom.om.util.AXIOMUtil;
+import org.apache.axiom.soap.SOAP11Constants;
+import org.apache.axiom.soap.SOAP12Constants;
 import org.apache.axis2.Constants;
 import org.apache.synapse.MessageContext;
 import org.apache.synapse.SynapseException;
@@ -39,6 +42,8 @@ import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -416,6 +421,96 @@ public class TriggerTest {
     }
 
     @Test
+    public void xmlCarriesTheNamespacesInScopeOnTheElement() throws Exception {
+        MessageContext context = soap11("xmlns:t=\"urn:reasons\" xmlns:p=\"urn:outer\"", "xmlns:b=\"urn:body\"",
+                "<reason xmlns:p=\"urn:inner\">t:Rejected b:Done p:Inner</reason>");
+
+        OMElement captured = AXIOMUtil.stringToOM(Trigger.from(context, KEY, LIMIT).payload());
+        assertEquals("urn:reasons", captured.findNamespaceURI("t").getNamespaceURI());
+        assertEquals("urn:body", captured.findNamespaceURI("b").getNamespaceURI());
+        assertEquals("the declaration on the element wins", "urn:inner",
+                captured.findNamespaceURI("p").getNamespaceURI());
+        assertNull("the SOAP envelope namespace is not copied", captured.findNamespaceURI("soapenv"));
+        assertEquals("t:Rejected b:Done p:Inner", captured.getText());
+    }
+
+    @Test
+    public void defaultNamespaceOfAnAncestorGoesOnlyToAnElementWithAPrefix() throws Exception {
+        MessageContext prefixed = soap11("xmlns=\"urn:default\"", "",
+                "<x:order xmlns:x=\"urn:x\"><item>1</item></x:order>");
+        OMElement captured = AXIOMUtil.stringToOM(Trigger.from(prefixed, KEY, LIMIT).payload());
+        assertEquals("urn:x", captured.getNamespace().getNamespaceURI());
+        assertEquals("urn:default", captured.findNamespaceURI("").getNamespaceURI());
+        assertEquals("urn:default", captured.getFirstElement().getNamespace().getNamespaceURI());
+
+        // An element with no prefix takes its default namespace from its own name, here none.
+        MessageContext none = soap11("xmlns=\"urn:default\"", "", "<plain xmlns=\"\"><leaf>x</leaf></plain>");
+        String asItIs = none.getEnvelope().getBody().getFirstElement().toString();
+        String payload = Trigger.from(none, KEY, LIMIT).payload();
+        assertEquals(asItIs, payload);
+        OMElement plain = AXIOMUtil.stringToOM(payload);
+        assertTrue(plain.getNamespace() == null || plain.getNamespace().getNamespaceURI().isEmpty());
+        assertTrue(plain.getFirstElement().getNamespace() == null
+                || plain.getFirstElement().getNamespace().getNamespaceURI().isEmpty());
+    }
+
+    @Test
+    public void xmlWithNothingInheritedIsCapturedAsItIs() throws Exception {
+        MessageContext soap = soap11("", "", "<order xmlns=\"urn:matrix\"><a:n xmlns:a=\"urn:a\">1</a:n></order>");
+        String asItIs = soap.getEnvelope().getBody().getFirstElement().toString();
+        assertEquals(asItIs, Trigger.from(soap, KEY, LIMIT).payload());
+
+        MessageContext plain = Contexts.xml("<a/>");
+        PayloadMatrix.arrive(axis2(plain), "application/xml",
+                "<order xmlns=\"urn:matrix\"><n>1</n></order>".getBytes(StandardCharsets.UTF_8),
+                new HashMap<String, String>());
+        asItIs = plain.getEnvelope().getBody().getFirstElement().toString();
+        assertEquals(asItIs, Trigger.from(plain, KEY, LIMIT).payload());
+    }
+
+    @Test
+    public void soapFaultIsRefusedInBothFamilies() throws Exception {
+        String refused = String.format(SuspendConstants.MSG_TRIGGER_SOAP_FAULT, KEY);
+        MessageContext soap11 = soap11("", "", "<soapenv:Fault><faultcode>soapenv:Server</faultcode>"
+                + "<faultstring>down</faultstring></soapenv:Fault>");
+        assertNotNull(soap11.getEnvelope().getBody().getFault());
+        assertRefused(soap11, LIMIT, refused);
+        axis2(soap11).setProperty(Constants.Configuration.MESSAGE_TYPE, "application/json");
+        assertRefused(soap11, LIMIT, refused);
+
+        MessageContext soap12 = soap12("<soapenv:Fault><soapenv:Code><soapenv:Value>soapenv:Receiver"
+                + "</soapenv:Value></soapenv:Code><soapenv:Reason><soapenv:Text xml:lang=\"en\">down</soapenv:Text>"
+                + "</soapenv:Reason></soapenv:Fault>");
+        assertNotNull(soap12.getEnvelope().getBody().getFault());
+        assertRefused(soap12, LIMIT, refused);
+
+        // A plain XML body with the SOAP fault element at the top is refused too.
+        MessageContext plain = Contexts.xml("<a/>");
+        PayloadMatrix.arrive(axis2(plain), "application/xml", ("<f:Fault xmlns:f=\""
+                + SOAP11Constants.SOAP_ENVELOPE_NAMESPACE_URI + "\"><faultcode>f:Client</faultcode></f:Fault>")
+                .getBytes(StandardCharsets.UTF_8), new HashMap<String, String>());
+        assertRefused(plain, LIMIT, refused);
+    }
+
+    @Test
+    public void faultInAnotherNamespaceOrInsideThePayloadIsNotRefused() throws Exception {
+        // Plain XML, the SOAP builder of the engine takes every body element named Fault as a fault.
+        MessageContext other = Contexts.xml("<a/>");
+        PayloadMatrix.arrive(axis2(other), "application/xml",
+                "<Fault xmlns=\"urn:other\"><code>x</code></Fault>".getBytes(StandardCharsets.UTF_8),
+                new HashMap<String, String>());
+        assertEquals("<Fault xmlns=\"urn:other\"><code>x</code></Fault>", Trigger.from(other, KEY, LIMIT).payload());
+
+        MessageContext inside = soap11("", "", "<result xmlns=\"urn:other\"><soapenv:Fault>"
+                + "<faultcode>soapenv:Server</faultcode></soapenv:Fault></result>");
+        OMElement payload = AXIOMUtil.stringToOM(Trigger.from(inside, KEY, LIMIT).payload());
+        assertEquals("result", payload.getLocalName());
+        assertEquals("Fault", payload.getFirstElement().getLocalName());
+        assertEquals(SOAP11Constants.SOAP_ENVELOPE_NAMESPACE_URI,
+                payload.getFirstElement().getNamespace().getNamespaceURI());
+    }
+
+    @Test
     public void jsonPrimitiveIsReadFromTheElementTheEngineBuilt() throws Exception {
         PayloadMatrix.assumeUtf8Default();
         // The engine builds a value at the top of a JSON body as a plain element. It reads the stream with the
@@ -556,6 +651,30 @@ public class TriggerTest {
     private static MessageContext jsonStream(byte[] bytes) throws Exception {
         MessageContext context = Contexts.xml("<a/>");
         JsonUtil.getNewJsonPayload(axis2(context), new ByteArrayInputStream(bytes), true, true);
+        return context;
+    }
+
+    /**
+     * A SOAP 1.1 callback with the declarations on the Envelope and on the Body, built by the engine.
+     */
+    private static MessageContext soap11(String envelope, String body, String element) throws Exception {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("SOAPAction", PayloadMatrix.SOAP_ACTION);
+        return soap("text/xml; charset=UTF-8", SOAP11Constants.SOAP_ENVELOPE_NAMESPACE_URI, headers, envelope,
+                body, element);
+    }
+
+    private static MessageContext soap12(String element) throws Exception {
+        return soap("application/soap+xml; charset=UTF-8", SOAP12Constants.SOAP_ENVELOPE_NAMESPACE_URI,
+                new HashMap<String, String>(), "", "", element);
+    }
+
+    private static MessageContext soap(String contentType, String namespace, Map<String, String> headers,
+                                       String envelope, String body, String element) throws Exception {
+        MessageContext context = Contexts.xml("<a/>");
+        String document = "<soapenv:Envelope xmlns:soapenv=\"" + namespace + "\" " + envelope + "><soapenv:Body "
+                + body + ">" + element + "</soapenv:Body></soapenv:Envelope>";
+        PayloadMatrix.arrive(axis2(context), contentType, document.getBytes(StandardCharsets.UTF_8), headers);
         return context;
     }
 

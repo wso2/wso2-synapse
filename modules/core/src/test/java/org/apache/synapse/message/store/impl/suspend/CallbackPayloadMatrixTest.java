@@ -196,7 +196,7 @@ public class CallbackPayloadMatrixTest {
         PAYLOAD_FACTORY_XML, ENRICH_FROM_PROPERTY, ENRICH_JSON_TARGET, ENRICH_JSON_TARGET_THEN_JSON_TYPE,
         ENRICH_ASCII_FROM_PROPERTY, BODY_REPLACED_STREAM_LEFT, CONTENT_TYPE_ONLY_CHANGED, BOTH_TYPES_CHANGED,
         EMPTY, TWO_TOP_ELEMENTS, AT_SIZE_LIMIT, ONE_BYTE_OVER, GET_WITHOUT_BODY, WITHOUT_SOAP_ACTION,
-        XML_MESSAGE_TYPE
+        XML_MESSAGE_TYPE, SOAP_FAULT, SOAP_FAULT_JSON_TYPE, FAULT_IN_OTHER_NAMESPACE, FAULT_INSIDE_PAYLOAD
     }
 
     /**
@@ -297,6 +297,21 @@ public class CallbackPayloadMatrixTest {
             for (String charset : CHARSETS) {
                 forms.add(new Form("text/xml", charset, State.WITHOUT_SOAP_ACTION));
             }
+            // A SOAP fault as the body, also as plain XML and with the JSON message type. An element named
+            // Fault in another namespace, and a fault inside another body element, are normal payloads. A
+            // text/xml post with no SOAPAction carries the whole envelope as its body element. The SOAP
+            // builder of the engine takes every body element named Fault as a fault, so an element named Fault
+            // in another namespace is sent as plain XML only.
+            for (String type : Arrays.asList("text/xml", "application/soap+xml", "application/xml")) {
+                for (String charset : CHARSETS) {
+                    forms.add(new Form(type, charset, State.SOAP_FAULT));
+                }
+            }
+            forms.add(new Form("text/xml", null, State.SOAP_FAULT_JSON_TYPE));
+            forms.add(new Form("application/xml", null, State.FAULT_IN_OTHER_NAMESPACE));
+            for (String type : Arrays.asList("text/xml", "application/xml")) {
+                forms.add(new Form(type, null, State.FAULT_INSIDE_PAYLOAD));
+            }
             for (String type : Arrays.asList("application/json", "application/xml")) {
                 forms.add(new Form(type, null, State.AT_SIZE_LIMIT));
                 forms.add(new Form(type, null, State.ONE_BYTE_OVER));
@@ -321,7 +336,8 @@ public class CallbackPayloadMatrixTest {
             String header = type == null ? null : PayloadMatrix.contentTypeHeader(type, charset);
             Map<String, String> callbackHeaders = new HashMap<>();
             callbackHeaders.put(PayloadMatrix.CALLBACK_HEADER, "c1");
-            if ("text/xml".equals(PayloadMatrix.mediaType(type)) && state != State.WITHOUT_SOAP_ACTION) {
+            if ("text/xml".equals(PayloadMatrix.mediaType(type)) && state != State.WITHOUT_SOAP_ACTION
+                    && state != State.FAULT_INSIDE_PAYLOAD) {
                 callbackHeaders.put("SOAPAction", PayloadMatrix.SOAP_ACTION);
             }
             try {
@@ -389,6 +405,9 @@ public class CallbackPayloadMatrixTest {
                     return PayloadMatrix.NON_ASCII;
                 case ENRICH_ASCII_FROM_PROPERTY:
                     return ASCII_TEXT;
+                case FAULT_IN_OTHER_NAMESPACE:
+                case FAULT_INSIDE_PAYLOAD:
+                    return PayloadMatrix.textFor(charset);
                 case BODY_REPLACED_STREAM_LEFT:
                     return REPLACED_TEXT;
                 default:
@@ -420,6 +439,18 @@ public class CallbackPayloadMatrixTest {
             if ("application/octet-stream".equals(media)) {
                 return new byte[]{0, 1, 2, (byte) 0xe9, (byte) 0xff};
             }
+            if (state == State.SOAP_FAULT || state == State.SOAP_FAULT_JSON_TYPE) {
+                return PayloadMatrix.xmlBody(media, charset, fault(media, text));
+            }
+            if (state == State.FAULT_IN_OTHER_NAMESPACE) {
+                return PayloadMatrix.xmlBody(media, charset,
+                        "<Fault xmlns=\"urn:matrix\"><reason>" + text + "</reason></Fault>");
+            }
+            if (state == State.FAULT_INSIDE_PAYLOAD) {
+                String fault = fault("text/xml", text);
+                return PayloadMatrix.xmlBody(media, charset, "text/xml".equals(media) ? fault
+                        : "<result xmlns=\"urn:matrix\">" + fault + "</result>");
+            }
             if (family() == Family.XML) {
                 return PayloadMatrix.xmlBody(media, charset, xml(text));
             }
@@ -440,6 +471,23 @@ public class CallbackPayloadMatrixTest {
             } catch (UnsupportedEncodingException e) {
                 throw new IllegalStateException(e);
             }
+        }
+
+        /**
+         * A SOAP fault with a code, the text as its reason and a detail, SOAP 1.2 for application/soap+xml and
+         * SOAP 1.1 for the other types.
+         */
+        private static String fault(String media, String text) {
+            if ("application/soap+xml".equals(media)) {
+                return "<soapenv:Fault xmlns:soapenv=\"http://www.w3.org/2003/05/soap-envelope\"><soapenv:Code>"
+                        + "<soapenv:Value>soapenv:Receiver</soapenv:Value></soapenv:Code><soapenv:Reason>"
+                        + "<soapenv:Text xml:lang=\"en\">" + text + "</soapenv:Text></soapenv:Reason>"
+                        + "<soapenv:Detail><e:info xmlns:e=\"urn:error\">" + text + "</e:info></soapenv:Detail>"
+                        + "</soapenv:Fault>";
+            }
+            return "<soapenv:Fault xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+                    + "<faultcode>soapenv:Server</faultcode><faultstring>" + text + "</faultstring>"
+                    + "<detail><e:info xmlns:e=\"urn:error\">" + text + "</e:info></detail></soapenv:Fault>";
         }
 
         private static String xml(String text) {
@@ -556,6 +604,10 @@ public class CallbackPayloadMatrixTest {
                 case XML_MESSAGE_TYPE:
                     mediators.add(PayloadMatrix.mediator("<property name=\"messageType\" value=\"application/xml\" "
                             + "scope=\"axis2\"/>"));
+                    break;
+                case SOAP_FAULT_JSON_TYPE:
+                    mediators.add(PayloadMatrix.mediator("<property name=\"messageType\" "
+                            + "value=\"application/json\" scope=\"axis2\"/>"));
                     break;
                 case BOTH_TYPES_CHANGED:
                     // The messageType property sets the content type and the Content-Type header too.

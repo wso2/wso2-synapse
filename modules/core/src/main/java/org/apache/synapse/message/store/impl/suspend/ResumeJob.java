@@ -25,6 +25,7 @@ import org.apache.synapse.MessageContext;
 import org.apache.synapse.SynapseConstants;
 import org.apache.synapse.SynapseException;
 import org.apache.synapse.core.axis2.Axis2MessageContext;
+import org.apache.synapse.transport.nhttp.NhttpConstants;
 import org.apache.synapse.transport.passthru.PassThroughConstants;
 
 import java.util.Map;
@@ -87,6 +88,9 @@ final class ResumeJob extends EntryJob {
             }
         } else {
             headers.putAll(trigger.headers());
+            // The transport keeps the second and later values of a repeated header in a map of their own and
+            // sends that map too. The values there belong to the parked message, so they go with the replace.
+            axis2Context.removeProperty(NhttpConstants.EXCESS_TRANSPORT_HEADERS);
         }
         headers.remove("Content-Length");
         headers.remove("Transfer-Encoding");
