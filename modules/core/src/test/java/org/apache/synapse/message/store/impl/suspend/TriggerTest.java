@@ -30,8 +30,10 @@ import org.apache.synapse.SynapseException;
 import org.apache.synapse.commons.json.JsonStreamFormatter;
 import org.apache.synapse.commons.json.JsonUtil;
 import org.apache.synapse.config.Entry;
+import org.apache.synapse.config.xml.XMLConfigConstants;
 import org.apache.synapse.core.axis2.Axis2MessageContext;
 import org.apache.synapse.mediators.TestUtils;
+import org.apache.synapse.mediators.builtin.PropertyMediator;
 import org.junit.Test;
 
 import java.io.ByteArrayInputStream;
@@ -540,6 +542,36 @@ public class TriggerTest {
             String formatted = formatterWrites(contexts[i]);
             assertEquals(written[i], formatted);
             assertEquals("the capture is what the formatter writes", formatted, captured);
+        }
+
+        // The preserve spaces setting, set the way a user sets it, on, off and not set, for a current stream, a
+        // stream left after the body was replaced, and no stream.
+        String spaced = "<jsonObject><reference>   </reference><changed>new</changed></jsonObject>";
+        String kept = "{\"reference\":\"   \",\"changed\":\"new\"}";
+        String dropped = "{\"reference\":null,\"changed\":\"new\"}";
+        for (String preserve : new String[]{"true", "false", null}) {
+            MessageContext current = jsonStream(kept.getBytes(StandardCharsets.UTF_8));
+            MessageContext stale = replacedLeavingTheStream("{\"reference\":\"old\"}".getBytes(StandardCharsets.UTF_8),
+                    spaced);
+            MessageContext none = Contexts.xml(spaced);
+            String[] states = {"current stream", "stale stream", "no stream"};
+            String[] expected = {kept, dropped, "true".equals(preserve) ? kept : dropped};
+            MessageContext[] spacedContexts = {current, stale, none};
+            for (int i = 0; i < spacedContexts.length; i++) {
+                String state = states[i] + ", preserve spaces " + preserve;
+                if (preserve != null) {
+                    PropertyMediator setting = new PropertyMediator();
+                    setting.setName(org.apache.synapse.commons.json.Constants.PRESERVE_SPACES);
+                    setting.setValue(preserve);
+                    setting.setScope(XMLConfigConstants.SCOPE_AXIS2);
+                    setting.mediate(spacedContexts[i]);
+                }
+                contentType(spacedContexts[i], "application/json");
+                String captured = Trigger.from(spacedContexts[i], KEY, LIMIT).payload();
+                String formatted = formatterWrites(spacedContexts[i]);
+                assertEquals(state, expected[i], formatted);
+                assertEquals(state + ": the capture is what the formatter writes", formatted, captured);
+            }
         }
     }
 

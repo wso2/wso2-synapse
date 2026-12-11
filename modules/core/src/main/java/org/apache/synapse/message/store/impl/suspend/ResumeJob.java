@@ -18,6 +18,7 @@
 
 package org.apache.synapse.message.store.impl.suspend;
 
+import org.apache.commons.collections.map.MultiValueMap;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.apache.synapse.FaultHandler;
@@ -28,13 +29,25 @@ import org.apache.synapse.core.axis2.Axis2MessageContext;
 import org.apache.synapse.transport.nhttp.NhttpConstants;
 import org.apache.synapse.transport.passthru.PassThroughConstants;
 
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Map;
+import java.util.Set;
 import java.util.Stack;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 final class ResumeJob extends EntryJob {
 
     private static final Log log = LogFactory.getLog(ResumeJob.class);
+
+    // The headers that the resume removes from the main map or sets in it.
+    private static final Set<String> SET_BY_RESUME = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+
+    static {
+        SET_BY_RESUME.addAll(Arrays.asList("Content-Length", "Transfer-Encoding", "Connection", "Host",
+                "Content-Type"));
+    }
 
     private final Trigger trigger;
 
@@ -85,6 +98,21 @@ final class ResumeJob extends EntryJob {
                 for (Map.Entry<?, ?> header : ((Map<?, ?>) parked).entrySet()) {
                     headers.put((String) header.getKey(), header.getValue());
                 }
+            }
+            // The transport keeps the second and later values of a repeated header in a map of their own and
+            // sends that map too. A copy without the names that the resume removes or sets takes its place, so
+            // a repeated Connection does not go out and the map of the parked request stays as it is.
+            Object repeated = axis2Context.getProperty(NhttpConstants.EXCESS_TRANSPORT_HEADERS);
+            if (repeated instanceof Map) {
+                MultiValueMap kept = new MultiValueMap();
+                for (Map.Entry<?, ?> header : ((Map<?, ?>) repeated).entrySet()) {
+                    if (!SET_BY_RESUME.contains((String) header.getKey())) {
+                        for (Object value : (Collection<?>) header.getValue()) {
+                            kept.put(header.getKey(), value);
+                        }
+                    }
+                }
+                axis2Context.setProperty(NhttpConstants.EXCESS_TRANSPORT_HEADERS, kept);
             }
         } else {
             headers.putAll(trigger.headers());

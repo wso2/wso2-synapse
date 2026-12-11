@@ -37,6 +37,7 @@ import org.apache.synapse.transport.passthru.util.RelayConstants;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
@@ -181,10 +182,16 @@ public final class Trigger {
                 OMElement element = onlyElement(triggering, key);
                 Charset charset = charset(namedCharset, key);
                 // The conversion removes the namespaces of the element it is given, and the callback flow
-                // goes on with its own body, so a copy is converted.
-                Map<String, Object> properties = new HashMap<>();
-                properties.put(org.apache.synapse.commons.json.Constants.PRESERVE_SPACES,
-                        axis2Context.getProperty(org.apache.synapse.commons.json.Constants.PRESERVE_SPACES));
+                // goes on with its own body, so a copy is converted. The formatter passes the preserve spaces
+                // setting only when the message has no JSON stream. With a stream left on the message it
+                // converts the element with no settings, and so does the store.
+                Map<String, Object> properties = null;
+                if (!(axis2Context.getProperty(org.apache.synapse.commons.json.Constants
+                        .ORG_APACHE_SYNAPSE_COMMONS_JSON_JSON_INPUT_STREAM) instanceof InputStream)) {
+                    properties = new HashMap<>();
+                    properties.put(org.apache.synapse.commons.json.Constants.PRESERVE_SPACES,
+                            axis2Context.getProperty(org.apache.synapse.commons.json.Constants.PRESERVE_SPACES));
+                }
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 try {
                     JsonUtil.writeAsJson(element.cloneOMElement(), out, properties, null,
