@@ -202,7 +202,7 @@ public class FreeMarkerTemplateProcessor extends TemplateProcessor {
 
         try {
             if (XML_TYPE.equals(mediaType) &&
-                    StringUtils.isNotEmpty(templateString) && !templateString.startsWith("<#ftl")) {
+                    StringUtils.isNotEmpty(templateString) && !templateString.trim().startsWith("<#ftl")) {
                 templateString = "<pfPadding>" + templateString + "</pfPadding>";
             }
 
