@@ -22,7 +22,10 @@ import org.apache.axiom.om.OMElement;
 import org.apache.synapse.Mediator;
 import org.apache.synapse.SynapseConstants;
 import org.apache.synapse.SynapseException;
+import org.apache.synapse.config.SynapseConfiguration;
 import org.apache.synapse.mediators.store.MessageStoreMediator;
+import org.apache.synapse.message.store.MessageStore;
+import org.apache.synapse.message.store.impl.suspend.SuspendConstants;
 import org.jaxen.JaxenException;
 
 import javax.xml.namespace.QName;
@@ -42,6 +45,7 @@ public class MessageStoreMediatorFactory extends AbstractMediatorFactory{
     private static final QName STORE_Q    = new QName(XMLConfigConstants.SYNAPSE_NAMESPACE, "store");
     private static final QName ATT_MESSAGE_STORE   = new QName("messageStore");
     private static final QName ATT_SEQUENCE   = new QName("sequence");
+    private static final QName ATT_ACTION = new QName("action");
 
     @Override
     protected Mediator createSpecificMediator(OMElement elem, Properties properties) {
@@ -75,6 +79,25 @@ public class MessageStoreMediatorFactory extends AbstractMediatorFactory{
 
         if(sequenceAtt != null) {
             messageStoreMediator.setOnStoreSequence(FactoryUtils.getFullyQualifiedName(properties, sequenceAtt.getAttributeValue()));
+        }
+
+        OMAttribute actionAtt = elem.getAttribute(ATT_ACTION);
+
+        if (actionAtt != null) {
+            if (!SuspendConstants.ACTION_RESUME.equals(actionAtt.getAttributeValue())) {
+                throw new SynapseException(String.format(SuspendConstants.MSG_UNSUPPORTED_STORE_ACTION,
+                        actionAtt.getAttributeValue()));
+            }
+            messageStoreMediator.setAction(actionAtt.getAttributeValue());
+        }
+
+        if (properties != null && properties.get(SynapseConstants.SYNAPSE_CONFIGURATION) instanceof SynapseConfiguration
+                && messageStoreMediator.getMessageStoreName() != null) {
+            MessageStore store = ((SynapseConfiguration) properties.get(SynapseConstants.SYNAPSE_CONFIGURATION))
+                    .getMessageStore(messageStoreMediator.getMessageStoreName());
+            if (store != null) {
+                messageStoreMediator.validateAgainst(store);
+            }
         }
 
         addAllCommentChildrenToList(elem, messageStoreMediator.getCommentsList());
