@@ -18,21 +18,26 @@
 package org.apache.synapse.mediators.store;
 
 import org.apache.axis2.AxisFault;
+import org.apache.synapse.ManagedLifecycle;
 import org.apache.synapse.Mediator;
 import org.apache.synapse.MessageContext;
+import org.apache.synapse.SynapseException;
 import org.apache.synapse.config.xml.SynapsePath;
 import org.apache.synapse.continuation.ContinuationStackManager;
+import org.apache.synapse.core.SynapseEnvironment;
 import org.apache.synapse.core.axis2.Axis2MessageContext;
 import org.apache.synapse.mediators.AbstractMediator;
 import org.apache.synapse.message.store.MessageStore;
 import org.apache.synapse.message.store.impl.jms.JmsStore;
+import org.apache.synapse.message.store.impl.suspend.SuspendConstants;
+import org.apache.synapse.message.store.impl.suspend.SuspendMessageStore;
 import org.apache.synapse.transport.nhttp.NhttpConstants;
 import org.apache.synapse.util.MessageHelper;
 
 /**
  * <code>MessageStoreMediator</code> will store the incoming Messages in associated MessageStore
  */
-public class MessageStoreMediator extends AbstractMediator{
+public class MessageStoreMediator extends AbstractMediator implements ManagedLifecycle {
 
     /**
      * Name of the Mediator
@@ -53,6 +58,11 @@ public class MessageStoreMediator extends AbstractMediator{
      * Sequence name to be invoked when the message is stored
      */
     private String  onStoreSequence;
+
+    /**
+     * Action of the mediator, null to store and resume to resume a suspended flow
+     */
+    private String action;
 
     /**
      * Status of the guaranteed delivery
@@ -89,6 +99,17 @@ public class MessageStoreMediator extends AbstractMediator{
             }
 
             if(messageStore != null) {
+
+                validateAgainst(messageStore);
+                if (messageStore instanceof SuspendMessageStore) {
+                    if (action == null) {
+                        return ((SuspendMessageStore) messageStore).suspend(synCtx, getMediatorPosition());
+                    }
+                    if (SuspendConstants.ACTION_RESUME.equals(action)) {
+                        ((SuspendMessageStore) messageStore).resume(synCtx);
+                        return true;
+                    }
+                }
 
                 if (messageStore.getParameters().get(PRODUCER_GUARANTEED_DELIVERY) != null) {
                     isGuaranteedDeliveryEnabled = Boolean.parseBoolean(messageStore.getParameters().get
@@ -184,6 +205,28 @@ public class MessageStoreMediator extends AbstractMediator{
         return false;
     }
 
+    public void init(SynapseEnvironment se) {
+        if (messageStoreName != null) {
+            MessageStore store = se.getSynapseConfiguration().getMessageStore(messageStoreName);
+            if (store != null) {
+                validateAgainst(store);
+            }
+        }
+    }
+
+    public void destroy() {
+    }
+
+    public void validateAgainst(MessageStore store) {
+        if (store instanceof SuspendMessageStore && onStoreSequence != null) {
+            throw new SynapseException(String.format(SuspendConstants.MSG_STORE_SEQUENCE_UNSUPPORTED, store.getName()));
+        }
+        if (SuspendConstants.ACTION_RESUME.equals(action) && !(store instanceof SuspendMessageStore)) {
+            throw new SynapseException(String.format(SuspendConstants.MSG_RESUME_REQUIRES_SUSPEND_STORE,
+                    store.getName()));
+        }
+    }
+
     public String getName() {
         return name;
     }
@@ -206,6 +249,14 @@ public class MessageStoreMediator extends AbstractMediator{
 
     public void setOnStoreSequence(String  onStoreSequence) {
         this.onStoreSequence = onStoreSequence;
+    }
+
+    public String getAction() {
+        return action;
+    }
+
+    public void setAction(String action) {
+        this.action = action;
     }
 
     public void setMessageStoreExp(SynapsePath messageStoreExp) {
