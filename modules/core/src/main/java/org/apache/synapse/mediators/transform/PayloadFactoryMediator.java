@@ -119,7 +119,7 @@ public class PayloadFactoryMediator extends AbstractMediator {
         if (mediaType.equals(XML_TYPE)) {
             try {
                 if (templateType.equals(FREEMARKER_TEMPLATE_TYPE)
-                        && StringUtils.isNotEmpty(updatedFormat) && updatedFormat.startsWith("<#ftl")) {
+                        && StringUtils.isNotEmpty(updatedFormat) && updatedFormat.trim().startsWith("<#ftl")) {
                     out = "<pfPadding>" + out + "</pfPadding>";
                 }
                 JsonUtil.removeJsonPayload(axis2MessageContext);
