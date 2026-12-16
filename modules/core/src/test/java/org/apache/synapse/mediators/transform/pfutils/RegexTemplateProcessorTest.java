@@ -19,6 +19,8 @@
 package org.apache.synapse.mediators.transform.pfutils;
 
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.jayway.jsonpath.Configuration;
 import com.jayway.jsonpath.Option;
 import com.jayway.jsonpath.spi.json.GsonJsonProvider;
@@ -241,6 +243,55 @@ public class RegexTemplateProcessorTest extends TestCase {
             TemplateProcessor templateProcessor = new RegexTemplateProcessor();
             String result = templateProcessor.processTemplate(template, mediaType, messageContext);
             Assert.assertEquals(expectedOutput, result);
+        }
+    }
+
+    /**
+     * Tests for values containing '$' characters inserted through quoted inline expressions ("${...}") in a JSON
+     * payload. The '$' must be treated as a literal and not as a regex group reference.
+     */
+    public static class DollarSignInQuotedInlineExpressionValues {
+
+        @Before
+        public void setUp() {
+            Configuration.setDefaults(new Configuration.Defaults() {
+                private final JsonProvider jsonProvider =
+                        new GsonJsonProvider(new GsonBuilder().serializeNulls().create());
+                private final MappingProvider mappingProvider = new GsonMappingProvider();
+
+                public JsonProvider jsonProvider() {
+                    return jsonProvider;
+                }
+
+                public MappingProvider mappingProvider() {
+                    return mappingProvider;
+                }
+
+                public Set<Option> options() {
+                    return EnumSet.noneOf(Option.class);
+                }
+            });
+        }
+
+        private static JsonObject process(String template, String variableName, Object value) throws Exception {
+            MessageContext messageContext = TestUtils.getTestContextJson("{}", null);
+            messageContext.setVariable(variableName, value);
+            String result = new RegexTemplateProcessor().processTemplate(template, "json", messageContext);
+            return JsonParser.parseString(result).getAsJsonObject();
+        }
+
+        @Test
+        public void testStringVariableWithDollarSign() throws Exception {
+            String template = "{\"errorDetail\": \"${vars.ERR_DETAIL}\"}";
+            String[] values = {
+                    "org.example.Executor$Worker.run",
+                    "price 10$",
+                    "cost $5",
+                    "at org.example.WorkerPool$1.run(WorkerPool.java:172)"
+            };
+            for (String value : values) {
+                Assert.assertEquals(value, process(template, "ERR_DETAIL", value).get("errorDetail").getAsString());
+            }
         }
     }
 }
