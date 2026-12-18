@@ -19,6 +19,8 @@
 package org.apache.synapse.mediators.transform.pfutils;
 
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.jayway.jsonpath.Configuration;
 import com.jayway.jsonpath.Option;
 import com.jayway.jsonpath.spi.json.GsonJsonProvider;
@@ -241,6 +243,121 @@ public class RegexTemplateProcessorTest extends TestCase {
             TemplateProcessor templateProcessor = new RegexTemplateProcessor();
             String result = templateProcessor.processTemplate(template, mediaType, messageContext);
             Assert.assertEquals(expectedOutput, result);
+        }
+    }
+
+    /**
+     * Tests for values containing '$' characters inserted through inline expressions ("${...}" and ${...}).
+     * The '$' must be treated as a literal and not as a regex group reference.
+     */
+    public static class DollarSignInInlineExpressionValues {
+
+        private static final String[] DOLLAR_VALUES = {"plain", "cost $5", "price 10$", "A$B", "X$1.Y", "${x}"};
+
+        @Before
+        public void setUp() {
+            Configuration.setDefaults(new Configuration.Defaults() {
+                private final JsonProvider jsonProvider =
+                        new GsonJsonProvider(new GsonBuilder().serializeNulls().create());
+                private final MappingProvider mappingProvider = new GsonMappingProvider();
+
+                public JsonProvider jsonProvider() {
+                    return jsonProvider;
+                }
+
+                public MappingProvider mappingProvider() {
+                    return mappingProvider;
+                }
+
+                public Set<Option> options() {
+                    return EnumSet.noneOf(Option.class);
+                }
+            });
+        }
+
+        private static String processRaw(String template, String mediaType, String variableName, Object value)
+                throws Exception {
+            MessageContext messageContext = TestUtils.getTestContextJson("{}", null);
+            messageContext.setVariable(variableName, value);
+            return new RegexTemplateProcessor().processTemplate(template, mediaType, messageContext);
+        }
+
+        private static JsonObject process(String template, String variableName, Object value) throws Exception {
+            return JsonParser.parseString(processRaw(template, "json", variableName, value)).getAsJsonObject();
+        }
+
+        @Test
+        public void testStringVariableWithDollarSign() throws Exception {
+            String template = "{\"errorDetail\": \"${vars.ERR_DETAIL}\"}";
+            String[] values = {
+                    "org.example.Executor$Worker.run",
+                    "price 10$",
+                    "cost $5",
+                    "at org.example.WorkerPool$1.run(WorkerPool.java:172)"
+            };
+            for (String value : values) {
+                Assert.assertEquals(value, process(template, "ERR_DETAIL", value).get("errorDetail").getAsString());
+            }
+        }
+
+        @Test
+        public void testJsonObjectAndArrayVariableWithDollarSign() throws Exception {
+            String template = "{\"data\": \"${vars.V}\"}";
+            for (String value : DOLLAR_VALUES) {
+                JsonObject object = new JsonObject();
+                object.addProperty("detail", value);
+                Assert.assertEquals(object.toString(), process(template, "V", object).get("data").getAsString());
+
+                String array = "[\"" + value + "\"]";
+                Assert.assertEquals(array, process(template, "V", JsonParser.parseString(array))
+                        .get("data").getAsString());
+            }
+        }
+
+        @Test
+        public void testStringInXmlAttributeWithDollarSign() throws Exception {
+            String template = "<r d=\"${vars.V}\"/>";
+            for (String value : DOLLAR_VALUES) {
+                Assert.assertEquals("<pfPadding><r d=\"" + value + "\"/></pfPadding>",
+                        processRaw(template, "xml", "V", value));
+            }
+            // A backslash is written as it is.
+            Assert.assertEquals("<pfPadding><r d=\"a\\b\"/></pfPadding>", processRaw(template, "xml", "V", "a\\b"));
+        }
+
+        @Test
+        public void testQuotedStringInTextWithDollarSign() throws Exception {
+            String template = "value=\"${vars.V}\"";
+            for (String value : DOLLAR_VALUES) {
+                Assert.assertEquals("value=\"" + value + "\"", processRaw(template, "text", "V", value));
+            }
+            // A backslash is written as it is.
+            Assert.assertEquals("value=\"a\\b\"", processRaw(template, "text", "V", "a\\b"));
+        }
+
+        @Test
+        public void testJsonObjectInUnquotedXmlWithDollarSign() throws Exception {
+            String template = "<r><d>${vars.V}</d></r>";
+            for (String value : DOLLAR_VALUES) {
+                JsonObject object = new JsonObject();
+                object.addProperty("k", value);
+                Assert.assertEquals("<pfPadding><r><d><k>" + value + "</k></d></r></pfPadding>",
+                        processRaw(template, "xml", "V", object));
+            }
+            // Values without '$' are written as before (see PayloadFactorySynapseExpressionTestCase).
+            JsonObject object = new JsonObject();
+            object.addProperty("k", "abc\\ndef");
+            Assert.assertEquals("<pfPadding><r><d><k>abc\\\\ndef</k></d></r></pfPadding>",
+                    processRaw(template, "xml", "V", object));
+        }
+
+        @Test
+        public void testXmlStringInUnquotedJsonWithDollarSign() throws Exception {
+            String template = "{\"d\": ${vars.V}}";
+            for (String value : DOLLAR_VALUES) {
+                JsonObject result = process(template, "V", "<a>" + value + "</a>");
+                Assert.assertEquals(value, result.getAsJsonObject("d").get("a").getAsString());
+            }
         }
     }
 }

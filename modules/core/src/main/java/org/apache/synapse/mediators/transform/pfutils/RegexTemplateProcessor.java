@@ -110,20 +110,33 @@ public class RegexTemplateProcessor extends TemplateProcessor {
                         replacementValue = prepareJSONPrimitiveReplacementValue(expressionResult, mediaType);
                     } else if (expressionResult instanceof JsonElement) {
                         // Escape JSON object and Arrays since we need to consider it as
-                        replacementValue = escapeJson(Matcher.quoteReplacement(gson.toJson(expressionResult)));
                         if (XML_TYPE.equals(mediaType)) {
-                            replacementValue = convertJsonToXML(replacementValue);
+                            replacementValue = convertJsonToXML(
+                                    escapeJson(Matcher.quoteReplacement(gson.toJson(expressionResult))));
+                        } else {
+                            // Escape as a JSON string first, then quote for appendReplacement last, so that '$' in
+                            // the value is not read as a group reference.
+                            replacementValue = Matcher.quoteReplacement(
+                                    escapeJsonString(gson.toJson(expressionResult)));
                         }
                     } else {
                         replacementValue = expressionResult.toString();
                         if (XML_TYPE.equals(mediaType)) {
-                            replacementValue = StringEscapeUtils.escapeXml10(replacementValue);
+                            // Quote for appendReplacement so that '$' and '\' are written as literals.
+                            replacementValue = Matcher.quoteReplacement(
+                                    StringEscapeUtils.escapeXml10(replacementValue));
+                        } else if (TEXT_TYPE.equals(mediaType)) {
+                            // Text is written as it is; quote it for appendReplacement.
+                            replacementValue = Matcher.quoteReplacement(replacementValue);
                         } else if (JSON_TYPE.equals(mediaType)) {
                             if (isXML(replacementValue)) {
                                 // consider the replacement value as a literal XML
                                 replacementValue = escapeSpecialChars(Matcher.quoteReplacement(replacementValue));
                             } else {
-                                replacementValue = escapeSpecialCharactersOfJson(replacementValue);
+                                // Escape '$' last, just before appendReplacement, so it is not read as a group
+                                // reference (e.g. "cost $5" would otherwise fail with "No group 5").
+                                replacementValue = escapeDollarSignsInReplacement(
+                                        escapeSpecialCharactersOfJson(replacementValue));
                             }
                         }
                     }
@@ -137,14 +150,17 @@ public class RegexTemplateProcessor extends TemplateProcessor {
                         replacementValue = prepareJSONPrimitiveReplacementValue(expressionResult, mediaType);
                     } else if (expressionResult instanceof JsonElement) {
                         if (XML_TYPE.equals(mediaType)) {
-                            replacementValue = convertJsonToXML(replacementValue);
+                            // quoteReplacement escapes '$' itself, so drop the "\$" escape that convertJsonToXML
+                            // adds; otherwise '$' is written as "\$". The other escapes are kept as they are.
+                            replacementValue = convertJsonToXML(replacementValue).replace("\\$", "$");
                             replacementValue = Matcher.quoteReplacement(replacementValue);
                         } else {
                             replacementValue = Matcher.quoteReplacement(gson.toJson(expressionResult));
                         }
                     } else {
                         if (JSON_TYPE.equals(mediaType) && isXML(replacementValue)) {
-                            replacementValue = convertXMLToJSON(replacementValue);
+                            // The converted JSON is already escaped for appendReplacement except for '$'.
+                            replacementValue = escapeDollarSignsInReplacement(convertXMLToJSON(replacementValue));
                         } else {
                             if (XML_TYPE.equals(mediaType) && !isXML(replacementValue)) {
                                 replacementValue = StringEscapeUtils.escapeXml10(replacementValue);
@@ -214,6 +230,46 @@ public class RegexTemplateProcessor extends TemplateProcessor {
     private String escapeJson(String value) {
         // Manual escape for JSON: escaping double quotes and backslashes
         return value.replace("\"", "\\\"").replace("\\", "\\\\");
+    }
+
+    /**
+     * Escapes a value so that it can be embedded as the content of a JSON string literal
+     * (backslashes first, then double quotes).
+     *
+     * @param value value to escape
+     * @return escaped value
+     */
+    private String escapeJsonString(String value) {
+        return value.replace("\\", "\\\\").replace("\"", "\\\"");
+    }
+
+    /**
+     * Escapes the '$' characters of a replacement string used with {@link Matcher#appendReplacement} so that they
+     * are treated as literals instead of group references. Existing escape pairs (a backslash followed by any
+     * character) are kept as they are, so values that are already escaped are not changed.
+     *
+     * @param replacement replacement string
+     * @return replacement string with '$' characters escaped
+     */
+    private String escapeDollarSignsInReplacement(String replacement) {
+        // Nothing to escape; return the value unchanged.
+        if (replacement.indexOf('$') < 0) {
+            return replacement;
+        }
+        StringBuilder escaped = new StringBuilder(replacement.length() + 8);
+        for (int i = 0; i < replacement.length(); i++) {
+            char c = replacement.charAt(i);
+            if (c == '\\' && i + 1 < replacement.length()) {
+                // Already escaped pair (e.g. \$ or \"): copy both characters as they are.
+                escaped.append(c).append(replacement.charAt(++i));
+            } else if (c == '$') {
+                // Unescaped '$': escape it so it is written as a literal '$'.
+                escaped.append("\\$");
+            } else {
+                escaped.append(c);
+            }
+        }
+        return escaped.toString();
     }
 
     private String convertJsonToXML(String replacementValue) {
