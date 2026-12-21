@@ -134,17 +134,29 @@ public class TargetRequest {
         long contentLength = -1;
         String contentLengthHeader = null;
         LinkedHashSet<String> httpContentLengthHeader = headers.get(HTTP.CONTENT_LEN);
-         
+        if (httpContentLengthHeader != null && httpContentLengthHeader.iterator().hasNext()) {
+            contentLengthHeader = httpContentLengthHeader.iterator().next();
+        }
 
-	    if(httpContentLengthHeader != null && httpContentLengthHeader.iterator().hasNext()) {
-	    	contentLengthHeader = httpContentLengthHeader.iterator().next();
-	    }
-         
+        // HTTP header names are case-insensitive but the headers map is not. Remove every case variant of
+        // Content-Length (e.g. a preserved "content-length"), otherwise it is copied to the outgoing request
+        // next to the entity length and httpcore fails with "Content-Length header already present".
+        Iterator<Map.Entry<String, LinkedHashSet<String>>> headerIterator = headers.entrySet().iterator();
+        while (headerIterator.hasNext()) {
+            Map.Entry<String, LinkedHashSet<String>> header = headerIterator.next();
+            if (HTTP.CONTENT_LEN.equalsIgnoreCase(header.getKey())) {
+                if (contentLengthHeader == null && header.getValue() != null
+                        && header.getValue().iterator().hasNext()) {
+                    contentLengthHeader = header.getValue().iterator().next();
+                }
+                headerIterator.remove();
+            }
+        }
+
         if (contentLengthHeader != null) {
             contentLength = Long.parseLong(contentLengthHeader);
-            headers.remove(HTTP.CONTENT_LEN);
         }
-        
+
         MessageContext requestMsgCtx = TargetContext.get(conn).getRequestMsgCtx();
         
 
